@@ -36,7 +36,7 @@ jobs:
   # NPU 三款產品組態 (Xuanji-X1-Nano / X1 / X1-Pro): 各自的 CRV + SVA + coverage 100% (含效能門檻) 與 mutation 測試
   npu:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 240   # pro: FP8/BF16 後 coverage ~51 分 + mutation (103 個) 超過 150 分
     strategy:
       fail-fast: false
       matrix:
@@ -61,7 +61,7 @@ jobs:
   # NPU Subsystem (npu_core + DMA + 命令前端): 三款組態各自 coverage 100% + DMA 吞吐量 + mutation
   npu-ss:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 240   # pro: FP8/BF16 後 6 個 seed 約 2.5 小時
     strategy:
       fail-fast: false
       matrix:
