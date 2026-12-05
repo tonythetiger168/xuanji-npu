@@ -1,18 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
-// Xuanji (原 ORCA v6.3) - NPU 產品組態 (v6.3.8)
+// Xuanji NPU 產品組態: NPU-<T數> (峰值 INT8 TOPS, 時脈統一假設 1 GHz, 尚未合成 / 時序收斂)
 `include "npu_pkg.sv"
-
-// 四款產品 = 同一份 npu_core RTL 的三組參數 (見 docs/npu.md 的效能與驗證結果)。
-//   峰值 INT8 = N² × NCU MAC/拍 × 2 op; 例如 1 GHz 時 Nano 32 GOPS / X1 512 GOPS / Pro 4.1 TOPS / Max 49 TOPS
-//   (時脈為假設值, 尚未做合成 / 時序收斂)。
+// 全部產品 = 同一份 npu_core RTL 的不同參數 (見 docs/npu.md)。
+//   每顆 die 峰值 INT8 = N² × NCU MAC/拍 × 2 op × 1 GHz; 產品峰值 = 每 die × dies。
+//   dies > 1 的產品需要 SoC 端的多 die 分派 (xuanji-core rtl/soc), 本 repo 只描述每顆 die 的 NPU。
+//   NCU 上限 61: orca_npu_ss 的命令 ID 為 8 bit, 在途上限 OC_MAX = 4·NCU + 10 須 <= 255。
+//
+//   名稱       取代 (舊 ORCA 代號)            N   NCU  NB  dies  每 die TOPS  產品 TOPS
+//   NPU-0      (X1-Nano, CI 小組態)           4    1    2    1      0.03        0.03
+//   NPU-1      Kestrel v5.0 (取代 X1)         8    8    8    1      1.0         1.0
+//   NPU-4      Falcon v5.1  (= 舊 X1-Pro)    16    8   16    1      4.1         4.1
+//   NPU-8      Hawk v5.2                     16   16   16    1      8.2         8.2
+//   NPU-12     Phoenix-E v6.1                16   24   16    1     12.3        12.3
+//   NPU-16     Phoenix v6.0                  32    8   32    1     16.4        16.4
+//   NPU-32     Phoenix+ v6.2                 32    8   32    2     16.4        32.8
+//   NPU-200    Roc-E v7.1   (每 die = 舊 X1-Max) 32  24  32    4     49.2       196.6
+//   NPU-256    Roc-C v7.0c                   32   32   32    4     65.5       262.1
+//   NPU-512    Roc-D v7.0d                   32   42   32    6     86.0       516.1
+//   NPU-825    Roc v7.0                      32   51   32    8    104.4       835.6
+//   NPU-2000   Garuda v7.2                   32   61   32   16    124.9      1998.8
 package npu_products_pkg;
-  typedef struct packed { int unsigned n, ncu, nb, depth; } npu_cfg_t;
-  localparam npu_cfg_t X1_NANO = '{n: 4,  ncu: 1, nb: 2,  depth: 512};    // 16 MAC/拍,   L2 64 KiB
-  localparam npu_cfg_t X1      = '{n: 8,  ncu: 4, nb: 4,  depth: 1024};   // 256 MAC/拍,  L2 256 KiB
-  localparam npu_cfg_t X1_PRO  = '{n: 16, ncu: 8, nb: 16, depth: 1024};   // 2048 MAC/拍, L2 1 MiB
-  localparam npu_cfg_t X1_MAX  = '{n: 32, ncu: 24, nb: 32, depth: 1024};  // 24576 MAC/拍, L2 2 MiB (手機 / AI PC)
-  // NPU Subsystem DMA 在途上限 (orca_npu_ss 的 OUT): 外部讀取延遲 L 拍時 DMA 吞吐量 = min(1, OUT / (L + 3)) line/拍
-  // v6.3.13: Nano 16 → 32、X1 32 → 64、Pro 64 → 128 (DRAM 級延遲約 100 拍時: 解碼 LD 只需外部 0.5 line/拍, X1 以上
-  // 都能讓 L2 寫入滿速; COPY 時 Pro / Max 接近 1 line/拍)。FIFO = OUT × 64 B, 合成時應對應到 SRAM。
-  localparam int X1_NANO_TILE_OUT = 32, X1_TILE_OUT = 64, X1_PRO_TILE_OUT = 128, X1_MAX_TILE_OUT = 128;
+  typedef struct packed { int unsigned n, ncu, nb, depth, dies, tile_out; } npu_cfg_t;
+  localparam npu_cfg_t NPU_0    = '{n: 4,  ncu: 1,  nb: 2,  depth: 512,  dies: 1,  tile_out: 32};   // L2 64 KiB
+  localparam npu_cfg_t NPU_1    = '{n: 8,  ncu: 8,  nb: 8,  depth: 1024, dies: 1,  tile_out: 64};   // L2 512 KiB
+  localparam npu_cfg_t NPU_4    = '{n: 16, ncu: 8,  nb: 16, depth: 1024, dies: 1,  tile_out: 128};  // L2 1 MiB
+  localparam npu_cfg_t NPU_8    = '{n: 16, ncu: 16, nb: 16, depth: 1024, dies: 1,  tile_out: 128};
+  localparam npu_cfg_t NPU_12   = '{n: 16, ncu: 24, nb: 16, depth: 1024, dies: 1,  tile_out: 128};
+  localparam npu_cfg_t NPU_16   = '{n: 32, ncu: 8,  nb: 32, depth: 1024, dies: 1,  tile_out: 128};  // L2 2 MiB
+  localparam npu_cfg_t NPU_32   = '{n: 32, ncu: 8,  nb: 32, depth: 1024, dies: 2,  tile_out: 128};
+  localparam npu_cfg_t NPU_200  = '{n: 32, ncu: 24, nb: 32, depth: 1024, dies: 4,  tile_out: 128};
+  localparam npu_cfg_t NPU_256  = '{n: 32, ncu: 32, nb: 32, depth: 1024, dies: 4,  tile_out: 128};
+  localparam npu_cfg_t NPU_512  = '{n: 32, ncu: 42, nb: 32, depth: 1024, dies: 6,  tile_out: 128};
+  localparam npu_cfg_t NPU_825  = '{n: 32, ncu: 51, nb: 32, depth: 1024, dies: 8,  tile_out: 128};
+  localparam npu_cfg_t NPU_2000 = '{n: 32, ncu: 61, nb: 32, depth: 1024, dies: 16, tile_out: 128};
+  // NPU Subsystem DMA 在途上限 tile_out (orca_npu_ss 的 OUT): 外部讀取延遲 L 拍時 DMA 吞吐量 = min(1, OUT / (L + 3)) line/拍。
+  // FIFO = OUT × 64 B, 合成時應對應到 SRAM。
 endpackage

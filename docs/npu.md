@@ -1,4 +1,34 @@
-# Xuanji-X1 NPU Subsystem: 三款產品組態與驗證
+# Xuanji NPU Subsystem: 產品組態 (NPU-<T數>) 與驗證
+
+## 產品命名: NPU-<T數>
+
+產品名稱就是峰值 INT8 TOPS (時脈統一假設 1 GHz, 尚未合成 / 時序收斂)。全部是同一份 `npu_core` RTL 的不同參數,
+取代舊 ORCA 的 11 代產品名稱 (Kestrel … Garuda) 與 X1-Nano / X1 / X1-Pro / X1-Max。參數見 `rtl/npu/npu_products.sv`
+與 `dv/scripts/npu_cfg.sh` (`npu_cfg npu<T>`)。
+
+| 名稱 | 取代 | 每 die: 陣列 × CU | 每 die MAC/拍 | dies | 每 die TOPS | 產品 TOPS | 驗證狀態 |
+|:--|:--|:--|--:|--:|--:|--:|:--|
+| NPU-0 | 原 X1-Nano (CI 小組態) | 4×4 × 1 | 16 | 1 | 0.03 | 0.03 | CI 100% coverage + mutation |
+| NPU-1 | Kestrel v5.0 (取代 X1) | 8×8 × 8 | 512 | 1 | 1.0 | 1.0 | CI 100% coverage + mutation (新組態, 待 CI 量測) |
+| NPU-4 | Falcon v5.1 (= 原 X1-Pro) | 16×16 × 8 | 2 048 | 1 | 4.1 | 4.1 | CI 100% coverage + mutation |
+| NPU-8 | Hawk v5.2 | 16×16 × 16 | 4 096 | 1 | 8.2 | 8.2 | 只有參數, 未跑 |
+| NPU-12 | Phoenix-E v6.1 | 16×16 × 24 | 6 144 | 1 | 12.3 | 12.3 | 只有參數, 未跑 |
+| NPU-16 | Phoenix v6.0 | 32×32 × 8 | 8 192 | 1 | 16.4 | 16.4 | 只有參數, 未跑 |
+| NPU-32 | Phoenix+ v6.2 | 32×32 × 8 | 8 192 | 2 | 16.4 | 32.8 | 需 SoC 多 die 分派 |
+| NPU-200 | Roc-E v7.1 | 32×32 × 24 (= 原 X1-Max) | 24 576 | 4 | 49.2 | 197 | 每 die: CI smoke + 本機 coverage; 需多 die |
+| NPU-256 | Roc-C v7.0c | 32×32 × 32 | 32 768 | 4 | 65.5 | 262 | 需多 die |
+| NPU-512 | Roc-D v7.0d | 32×32 × 42 | 43 008 | 6 | 86.0 | 516 | 需多 die |
+| NPU-825 | Roc v7.0 | 32×32 × 51 | 52 224 | 8 | 104.4 | 836 | 需多 die |
+| NPU-2000 | Garuda v7.2 | 32×32 × 61 | 62 464 | 16 | 124.9 | 1 999 | 需多 die |
+
+限制:
+- 每 die 的 CU 數上限 61: `orca_npu_ss` 的命令 ID 為 8 bit, 在途上限 OC_MAX = 4·NCU + 10 須 <= 255 (超過時 elaboration 報錯)。
+  NPU-2000 因此用 61 個 CU (1 999 TOPS); 要更多需加寬命令 ID。
+- dies > 1 的產品要靠 SoC 端 (xuanji-core `rtl/soc`) 把命令分派到每顆 die; 目前那邊的雲端外殼只送到 die 0。
+- N=32 組態每個 CU 在 Verilator 約 1.2 GB, CI 只建 2 個 CU 跑 smoke (`run_npu_smoke.sh`); 完整 coverage / mutation 由 NPU-0 / 1 / 4 收斂。
+- 本文件以下「舊 X1」的量測是退役組態 (8×8 × 4 CU, 512 GOPS) 的歷史數據; NPU-1 的數字以 CI 為準。
+
+## 舊組態的量測 (歷史)
 
 檔案: `rtl/npu/` (RTL)、`dv/npu/` (驗證)。舊 AI tile 的模組 (cluster / systolic / attention / HBM3 / NoC 介面卡 / KV cache / MoE router)
 已移到 `rtl/legacy/ai/`, **未經驗證**, 不屬於 NPU Subsystem。
@@ -10,9 +40,9 @@
 
 | 產品 | N×N 陣列 | 計算單元 (CU) | L2 bank × 容量 | 峰值 MAC/拍 | 峰值 INT8 @ 1 GHz* | 量測 MAC 利用率 (K=4000) | 對標 (市場層級, 見 STATUS_AND_ROADMAP §4b) |
 |---|---|---|---|---|---|---|---|
-| **Xuanji-X1-Nano** | 4×4 | 1 | 2 × 32 KiB = 64 KiB | 16 | 32 GOPS | 99.7% (15.9 MAC/拍) | MCU / IoT 的 AI 加速 (關鍵字偵測、感測器融合) |
-| **Xuanji-X1** | 8×8 | 4 | 4 × 64 KiB = 256 KiB | 256 | 512 GOPS | 99.2% (253.9 MAC/拍) | 邊緣視覺 / 小型模型推論 |
-| **Xuanji-X1-Pro** | 16×16 | 8 | 16 × 64 KiB = 1 MiB | 2048 | 4.1 TOPS | 98.1% (2010 MAC/拍) | 邊緣 AI / 機器人 (往 Ascend 310 級 16 TOPS 的路上) |
+| **NPU-0** | 4×4 | 1 | 2 × 32 KiB = 64 KiB | 16 | 32 GOPS | 99.7% (15.9 MAC/拍) | MCU / IoT 的 AI 加速 (關鍵字偵測、感測器融合) |
+| **舊 X1** | 8×8 | 4 | 4 × 64 KiB = 256 KiB | 256 | 512 GOPS | 99.2% (253.9 MAC/拍) | 邊緣視覺 / 小型模型推論 |
+| **NPU-4** | 16×16 | 8 | 16 × 64 KiB = 1 MiB | 2048 | 4.1 TOPS | 98.1% (2010 MAC/拍) | 邊緣 AI / 機器人 (往 Ascend 310 級 16 TOPS 的路上) |
 
 \* 時脈是假設值: **尚未做合成、時序收斂與面積 / 功耗評估**。TOPS = MAC/拍 × 2 × 時脈 × 利用率 (只計 INT8 GEMM)。
 利用率是 RTL 模擬量測 (`npu_core_tb +perf`: 每個 CU 一個 K=4000 的命令同時執行), 不是推論。
@@ -21,20 +51,20 @@ CI 以 95% 作為效能回歸門檻 (`dv/scripts/npu_cfg.sh`)。
 短 K 時固定開銷 (start、讀第一對 line、排空 2N−1 拍、輸出 N 列) 佔比上升, 陣列越大越明顯。
 單一波次 (`npu_core_tb +perf +perf_k=K`, 每個 CU 一個命令同時執行; 開銷無法被下一個命令遮蓋):
 
-| K | X1-Nano | X1 | X1-Pro |
+| K | NPU-0 | 舊 X1 | NPU-4 |
 |---|---|---|---|
 | 64 | 82.1% | 65.3% | 46.0% |
 | 256 | 94.8% | 88.0% | 77.6% |
 | 1024 | 98.7% | 96.7% | 93.2% |
 | 4000 | 99.7% | 99.2% | 98.1% |
 
-(v6.3.11 加入 L2 light sleep 後重新量測; 之前 X1 為 64.6 / 88.6 / 96.8 / 99.1%、Pro 為 46.4 / 77.8 / 93.4 / 98.2%)
+(v6.3.11 加入 L2 light sleep 後重新量測; 之前 舊 X1 為 64.6 / 88.6 / 96.8 / 99.1%、NPU-4 為 46.4 / 77.8 / 93.4 / 98.2%)
 
 連續命令 (v6.3.12 命令重疊, 見「架構 / 命令重疊」): `+perf_rounds=R` 把同一組 NCU 個命令連續送 R 輪
 (完成時只記錄 id, 結束後才讀回 C 比對, 不以 host 讀取佔用 L2 或回壓完成)。前一個命令排空 / 輸出 / 寫回時下一個命令
 已在預取與餵入, 固定開銷大部分被遮蓋。同一個 TB 量測 v6.3.11 RTL (不重疊) 作為對照:
 
-| K | 輪數 R | X1-Nano | X1 | X1-Pro | v6.3.11 X1 / Pro (同 TB) |
+| K | 輪數 R | NPU-0 | 舊 X1 | NPU-4 | v6.3.11 舊 X1 / NPU-4 (同 TB) |
 |---|---|---|---|---|---|
 | 64 | 8 | 93.4% | 89.8% | 83.4% | 65.9% / 47.6% |
 | 64 | 32 | 95.0% | 94.0% | **91.7%** | 66.0% / 48.0% |
@@ -45,7 +75,7 @@ CI 以 95% 作為效能回歸門檻 (`dv/scripts/npu_cfg.sh`)。
 
 (單一波次的數字不變: 第一個命令的開銷沒有前一個命令可以重疊。)
 
-X1-Max (N=32, NCU=24, NB=32; `npu_cfg max`; v6.3.12 量測, 同一 TB):
+NPU-200 (每 die) (N=32, NCU=24, NB=32; `npu_cfg npu200`; v6.3.12 量測, 同一 TB):
 
 | K | 單一波次 | 連續 8 輪 |
 |---|---|---|
@@ -57,12 +87,12 @@ N=32 的小 K 受 C 寫回限制: 一個 tile 的 C 是 64 個 line (4 KiB), K=6
 line, 24 個 CU 共用 32 個 bank 的單一寫入埠 — 寫回時間比計算長, 重疊遮不住。功能: `npu_core_tb` (seed 1, 450 個命令)
 errors = 0。
 
-X1-Max 的 NPU coverage 收斂 (v6.3.12, 本機; `run_npu_cov.sh max 4 200` 的全部 23 個執行, 以 `RESUME=1 NOREPORT=1 ONLY=...`
+NPU-200 (每 die) 的 NPU coverage 收斂 (v6.3.12, 本機; `run_npu_cov.sh npu200 4 200` 的全部 23 個執行, 以 `RESUME=1 NOREPORT=1 ONLY=...`
 分成多個行程並行, 最後 `REPORT_ONLY=1` 合併): line 100% (51)、branch 100% (106)、expr 100% (686)、toggle 100% (623 802,
 3 個 [C] 豁免)、covergroup 100% (243, 6 個 [C] 豁免)、SVA cover 100% (50); 豁免見 `dv/npu/waivers_max.txt`。
 core TB 每個 seed (200 命令) 約 2 小時 20 分、約 3.9 GB 記憶體 (4 個同時執行會超過 15 GB 而被 OOM 終止), 所以 CI 只做
-Max 的建置 + smoke (`npu-max-smoke`), 收斂在本機分段執行。效能: K=958 單一波次 81.0% (門檻 78%)、K=64 22.1%、K=256 53.8%
-(K=1024 受 slot 上限 958 限制, 與 K=958 相同)。Max 的 mutation 尚未執行 (每個 mutant 重建約 20 分鐘)。
+NPU-200 的建置 + smoke (`npu-max-smoke`), 收斂在本機分段執行。效能: K=958 單一波次 81.0% (門檻 78%)、K=64 22.1%、K=256 53.8%
+(K=1024 受 slot 上限 958 限制, 與 K=958 相同)。NPU-200 的 mutation 尚未執行 (每個 mutant 重建約 20 分鐘)。
 
 **尚未具備** (列為下一步, 不對外宣稱): BF16 / FP8、稀疏、卷積 / attention 專用資料流、SoC 的 APB 互連與 NoC / DRAM 連接
 (NPU Subsystem 在 SoC 頂層的命令與外部記憶體埠目前接死)、編譯器 / runtime。
@@ -94,7 +124,7 @@ npu_core 加上命令前端與 DMA, 成為可以直接下命令的子系統 (由
   (例如 GEMM 執行時 DMA 載入下一批資料); 軟體須保證並行命令的 L2 / 外部區域不重疊, 否則設 `wt`。
 - 完成順序不保證與命令順序相同。
 - **DMA 吞吐量**: 每拍 1 line (64 B); 外部讀取延遲 L 拍時為 min(1, OUT / (L + 3)) line/拍, OUT = 在途上限
-  (v6.3.13: Nano 32 / X1 64 / Pro 128 / Max 128; 之前 16 / 32 / 64 / 128)。量測 (`npu_ss_tb +perf_dma=L`) 見下表。
+  (v6.3.13: NPU-0 32 / 舊 X1 64 / NPU-4 128 / NPU-200 128; 之前 16 / 32 / 64 / 128)。量測 (`npu_ss_tb +perf_dma=L`) 見下表。
   解碼 LD 每個外部 line 寫 2 個 L2 line, 外部只需 0.5 line/拍就能讓 L2 寫入滿速。
 
 ### DMA 引擎 `npu_dma` (v6.3.13)
@@ -158,30 +188,30 @@ bash dv/scripts/run_npu_ss_mutation.sh <nano|x1|pro|all>                # 檢查
 
 | 組態 | DMA OUT | line | branch | expr | toggle | covergroup | SVA cover | mutation |
 |---|---|---|---|---|---|---|---|---|
-| X1-Nano | 16 | 100% (15) | 100% (76) | 100% (157) | 100% (39 032) | 100% (110) | 100% (44) | 38 / 38 |
-| X1 | 32 | 100% (15) | 100% (76) | 100% (157) | 100% (55 426) | 100% (158) | 100% (44) | 38 / 38 |
-| X1-Pro | 64 | 100% (15) | 100% (76) | 100% (157) | 100% (88 204) | 100% (254) | 100% (44) | 38 / 38 |
+| NPU-0 | 16 | 100% (15) | 100% (76) | 100% (157) | 100% (39 032) | 100% (110) | 100% (44) | 38 / 38 |
+| 舊 X1 | 32 | 100% (15) | 100% (76) | 100% (157) | 100% (55 426) | 100% (158) | 100% (44) | 38 / 38 |
+| NPU-4 | 64 | 100% (15) | 100% (76) | 100% (157) | 100% (88 204) | 100% (254) | 100% (44) | 38 / 38 |
 
 mutation (`run_npu_ss_mutation.sh`, 20 batch + 隨機上電一次): v6.3.12 三款 38 / 38 (含 2D DMA 3 個、`arb_nolock_w`);
 2D DMA 加入前為 35 / 35。加入向量引擎 (#19) 後原本
 有兩個 pattern 失效、數個存活, 修正: L2 仲裁器 (`npu_l2_arb2`) 加只看埠的 SVA (下游請求保持、round-robin 公平) — 原本
 「等待中換主端」與「固定優先權」只有形式證明抓得到; TB 的 VEC 程式加連續 ST / 連續 LD 變體, 與 DMA 爭用 host L2 埠
-(Pro 的固定優先權 mutant 在 12 batch 內沒有爭用, 預設改為 20 batch); `busy` 拿掉 `v_busy` 是等價 mutant (形式不變式
-v_busy ⇒ oc ≠ 0)。Pro 的 completion 競爭 bin「VEC 待回報時選中 DMA」在隨機中沒有出現, `fill_all` 加上只有 DMA 與 VEC
+(NPU-4 的固定優先權 mutant 在 12 batch 內沒有爭用, 預設改為 20 batch); `busy` 拿掉 `v_busy` 是等價 mutant (形式不變式
+v_busy ⇒ oc ≠ 0)。NPU-4 的 completion 競爭 bin「VEC 待回報時選中 DMA」在隨機中沒有出現, `fill_all` 加上只有 DMA 與 VEC
 競爭的情境 (prime 5)。2D DMA 新增的 mutant (列多一個 line、忽略列距、ST 的外部位址跟著讀端前進、位址高位遺失) 見
 `docs/npu.md`「形式驗證」與回歸紀錄。
 
 DMA 讀取吞吐量 (LD 2048 line, 外部埠全速; 寫入 ST 在所有情況為 0.998 line/拍):
 
-| 讀取延遲 L | X1-Nano (OUT 16) | X1 (OUT 32) | X1-Pro (OUT 64) |
+| 讀取延遲 L | NPU-0 (OUT 16) | 舊 X1 (OUT 32) | NPU-4 (OUT 64) |
 |---|---|---|---|
 | 0 | 0.996 | 0.996 | 0.996 |
 | OUT − 3 | 0.990 (L=13) | 0.982 (L=29) | 0.946 (L=61) |
 | 2 × OUT | 0.455 (L=32) | 0.472 (L=64) | 0.451 (L=128) |
 | 100 | 0.151 | 0.300 | 0.593 |
 
-量測值接近 min(1, OUT / (L + 3)) (OUT 大時略低: Pro L=61 為 0.946)。v6.3.12 重新量測; 與 v6.3.11 文件中的數字
-(Pro 0.967 / 0.481 / 0.609 等) 的差異來自 2D DMA 之後的 RTL — 以命令重疊前的 RTL (同一 TB) 量測 Pro L=61 / 100 同為
+量測值接近 min(1, OUT / (L + 3)) (OUT 大時略低: NPU-4 L=61 為 0.946)。v6.3.12 重新量測; 與 v6.3.11 文件中的數字
+(NPU-4 0.967 / 0.481 / 0.609 等) 的差異來自 2D DMA 之後的 RTL — 以命令重疊前的 RTL (同一 TB) 量測 NPU-4 L=61 / 100 同為
 0.946 / 0.593, 命令重疊不影響 DMA。 DRAM 級延遲 (約 100 拍) 下要接近滿速需要更大的 OUT 或多個 DMA 通道。
 
 ### NPU Subsystem 驗證中找到的問題
@@ -193,12 +223,12 @@ DMA 讀取吞吐量 (LD 2048 line, 外部埠全速; 寫入 ST 在所有情況為
 | 計數器寬度大於其界限 (在途數、未完成數) → 依界限縮小 | coverage → 改寫 RTL (不豁免) |
 | K = 0 的 GEMM 會違反 CU 的 K ≥ 1 假設 → tile 以 NOP 處理 | 設計審查 |
 | 外部埠 grant 未以 req 限定 | 設計審查 (TB 以與 req 無關的隨機 grant 驗證) |
-| mutation: 固定優先權的完成合併在 X1-Nano 存活 (「最多被搶先 2 次」太寬) → 加入確切 round-robin assertion `a_rr` | 檢查器 |
+| mutation: 固定優先權的完成合併在 NPU-0 存活 (「最多被搶先 2 次」太寬) → 加入確切 round-robin assertion `a_rr` | 檢查器 |
 | DMA 時脈關閉時發生非同步 reset, 以閘控時脈取樣的 SVA 誤報 → DMA SVA 改用 tile 的未閘控時脈 | 檢查器 |
 | TB: 結束時 `wait (!busy)` 不受 watchdog 保護、48 bit 計數器基準值以有號數比較 | TB |
-| **v6.3.12 命令重疊後 npu_core 容量變成 CQD + 4·NCU + 1 (每個 CU 持有 3 個命令 + 1 個待回報), 但 tile 的未完成數 `oc` 的寬度 / 上限仍依舊容量 (X1: 上限 12、4 bit, 實際可到 24 → 環繞, 等待旗標失效)** → `CCAP` 依新容量; 形式證明沒抓到, 因為 npu_core 替身的契約仍是舊容量 (替身契約必須隨被替換模組的介面一起改) | 模擬 SVA `a_oc_bound` (X1 隨機測試) |
+| **v6.3.12 命令重疊後 npu_core 容量變成 CQD + 4·NCU + 1 (每個 CU 持有 3 個命令 + 1 個待回報), 但 tile 的未完成數 `oc` 的寬度 / 上限仍依舊容量 (舊 X1: 上限 12、4 bit, 實際可到 24 → 環繞, 等待旗標失效)** → `CCAP` 依新容量; 形式證明沒抓到, 因為 npu_core 替身的契約仍是舊容量 (替身契約必須隨被替換模組的介面一起改) | 模擬 SVA `a_oc_bound` (舊 X1 隨機測試) |
 | v6.3.12: `fill_all` 以 `oc` 到達上限判斷「所有槽都滿」, 命令重疊後 GEMM 可能都還在 CU 內計算 (沒有完成在等) → 四方競爭的 bin 沒有出現 | coverage (`cg_cpl.cp_sel.all`) → 另等 GEMM 的完成 |
-| mutation `arb_nolock` (host L2 埠仲裁器等待中換主端) 在 X1 / Nano 存活: 需要「一個主端等 grant 時另一個開始請求, 且 round-robin 偏向後者」 → 加入埠層級 cover `c_rd_lock_*` / `c_wr_lock_*` (coverage 要求 100%) 與 directed `arb_lock` (以 L2 light sleep 喚醒製造等待); 另加寫入方向的 `arb_nolock_w` | mutation |
+| mutation `arb_nolock` (host L2 埠仲裁器等待中換主端) 在 舊 X1 / NPU-0 存活: 需要「一個主端等 grant 時另一個開始請求, 且 round-robin 偏向後者」 → 加入埠層級 cover `c_rd_lock_*` / `c_wr_lock_*` (coverage 要求 100%) 與 directed `arb_lock` (以 L2 light sleep 喚醒製造等待); 另加寫入方向的 `arb_nolock_w` | mutation |
 
 ## 形式驗證 (SymbiYosys)
 
@@ -376,11 +406,11 @@ L2 light sleep 量測 (`npu_core_tb` 的 `NPUCORE_LS` / `PERF_LS`: 睡眠或喚�
 
 | 組態 | 隨機命令 (4 seed) | 長 GEMM (K = 4000) 期間 | K = 4000 利用率 (不睡 → 睡) |
 |---|---|---|---|
-| X1-Nano | 15.1–52.5% | 0.0% | 99.7% (不變) |
-| X1 | 15.1–34.0% | 0.0% | 99.1% → 99.2% |
-| X1-Pro | 10.8–17.8% | 0.0% | 98.2% → 98.1% |
+| NPU-0 | 15.1–52.5% | 0.0% | 99.7% (不變) |
+| 舊 X1 | 15.1–34.0% | 0.0% | 99.1% → 99.2% |
+| NPU-4 | 10.8–17.8% | 0.0% | 98.2% → 98.1% |
 
-`LS_IDLE` 起初取 32: Pro (16 bank) 的長 GEMM 中 bank 偶有 32 拍沒被存取, 喚醒延遲讓利用率掉到 92.9% (效能門檻 95%
+`LS_IDLE` 起初取 32: NPU-4 (16 bank) 的長 GEMM 中 bank 偶有 32 拍沒被存取, 喚醒延遲讓利用率掉到 92.9% (效能門檻 95%
 失敗); 64 與 256 都是 98.0–98.1%, 取 64。只量 bank 處於睡眠的比例, 尚未合成, 不換算功耗。
 
 功能不依賴 clock gating: TB 隨機設定 `test_en` (強制開啟所有 ICG), 兩種情況的結果都必須與參考模型一致。
@@ -400,15 +430,15 @@ bash dv/scripts/run_npu_mutation.sh <nano|x1|pro|all>                # 檢查器
 | npu_core TB | `dv/npu/npu_core_tb.sv` | producer / consumer 並行: host 寫 A / B、讀回 C 與 CU 的 L2 存取競爭; burst 送命令 (佇列滿); 長時間不收完成 (全部 CU 同時待回報); 隨機 id; abort burst (佇列滿時 reset); 效能計數器寫入 (含接近 2^48); +long (K ≥ 32768, 位址超出容量折返, 後門參考值); +perf (利用率門檻); directed round-robin 折返 |
 | SVA | `dv/npu/npu_*_sva.sv` (bind) | 握手協定與保持、token 對齊 / 排空足夠、預取緩衝帳 (`a_line_acct`)、xbar 每 bank 每拍最多一讀一寫 / work-conserving / 有界等待、分派到編號最小的空閒 CU、完成輸出保持、時脈閘控安全 |
 | 報告 | `dv/scripts/cov_report.py --by-module` | 模組層級合併 (同一模組在不同 TB / instance 的同一點合併, generate 範圍仍分開; covergroup bin 原樣保留) |
-| 豁免 | `dv/npu/waivers*.txt` | 共用 0 項; 組態專屬 (參數造成的結構常數): Nano 3 項、X1 0 項、Pro 1 項 |
+| 豁免 | `dv/npu/waivers*.txt` | 共用 0 項; 組態專屬 (參數造成的結構常數): NPU-0 3 項、舊 X1 0 項、NPU-4 1 項 |
 
 ### 結果 (每款 4 seed × 200 命令 + 2 次隨機上電 + perf + long; v6.3.12 命令重疊後重新收斂)
 
 | 組態 | line | branch | expr | toggle | covergroup | SVA cover | 豁免 | mutation |
 |---|---|---|---|---|---|---|---|---|
-| X1-Nano | 100% (49) | 100% (106) | 100% (228) | 100% (32 690) | 100% (142) | 100% (45) | 3 [C] | 51 / 51 |
-| X1 | 100% (52) | 100% (108) | 100% (328) | 100% (67 894) | 100% (155) | 100% (47) | 0 | 53 / 53 |
-| X1-Pro | 100% (51) | 100% (106) | 100% (650) | 100% (163 308) | 100% (175) | 100% (47) | 1 [C] (3 個 toggle 點) | 52 / 52 |
+| NPU-0 | 100% (49) | 100% (106) | 100% (228) | 100% (32 690) | 100% (142) | 100% (45) | 3 [C] | 51 / 51 |
+| 舊 X1 | 100% (52) | 100% (108) | 100% (328) | 100% (67 894) | 100% (155) | 100% (47) | 0 | 53 / 53 |
+| NPU-4 | 100% (51) | 100% (106) | 100% (650) | 100% (163 308) | 100% (175) | 100% (47) | 1 [C] (3 個 toggle 點) | 52 / 52 |
 
 mutant 數因組態而異: NCU=1 時「多 CU 同拍計數」與「不優先閒置 CU」不適用 (等價), N=16 時「C 列放錯位置」不適用 (每列一個 line)。
 v6.3.12 新增 tile 管線化 (`res_no_last`、`no_last_stall`、`fl_no_skew`、`first_stuck`)、命令重疊 (`cu_pend_tag`、`cu_take_early`、
@@ -426,9 +456,9 @@ L2 SRAM 陣列 (`u_l2.mem`) 超過 toggle 寬度上限, 不量 toggle (儲存陣
 | 完成輸出以組合邏輯 round-robin 選擇: 等待 cpl_ready 期間另一個 CU 完成可能讓 cpl_id 改變 | 寫 SVA `a_cpl_hold` 時 → 改為輸出暫存 |
 | **CU 的 done 脈衝當拍仍被視為空閒: 同拍分派新命令, 其 id 蓋掉尚未回報的完成 (舊命令永遠不回報)** | burst 測試 (佇列有等待命令時才會發生) → `a_no_disp_done` |
 | round-robin 遮罩、狀態編碼中的恆定位元 | coverage → 改寫 RTL (不豁免) |
-| mutation 測試的漏洞: xbar 讀 / 寫改成固定優先權時, 16 bank 的 Pro 很少發生 bank 衝突而存活 | 加入 host bank hammer 與 directed 寫入公平性測試 |
+| mutation 測試的漏洞: xbar 讀 / 寫改成固定優先權時, 16 bank 的 NPU-4 很少發生 bank 衝突而存活 | 加入 host bank hammer 與 directed 寫入公平性測試 |
 | v6.3.12: CU SVA `a_no_rd_wr` (CU 不會同拍讀與寫) 是舊版「命令完全串行」的性質; 命令重疊後讀下一個 tile 與寫回前一個本來就同拍 → 改為 cover `c_rd_wr` | 新 RTL 第一次模擬 |
-| v6.3.12: 效能量測的 consumer 每個完成都以 host 埠讀回 C, 且隨機長時間不收完成 → 連續命令量測被 TB 自己卡住 (Pro K=64 只量到 25%) → 量測時只記錄 id, 結束後才比對 | 效能量測 |
+| v6.3.12: 效能量測的 consumer 每個完成都以 host 埠讀回 C, 且隨機長時間不收完成 → 連續命令量測被 TB 自己卡住 (NPU-4 K=64 只量到 25%) → 量測時只記錄 id, 結束後才比對 | 效能量測 |
 
 ### 驗證環境本身的問題 (記錄供參考)
 
@@ -443,7 +473,7 @@ L2 SRAM 陣列 (`u_l2.mem`) 超過 toggle 寬度上限, 不量 toggle (儲存陣
 - Verilator 中 rst_n 從 0 開始時沒有 negedge 事件: 非同步 reset 只在 reset 期間有時脈沿時生效, 所以「ICG 在 reset 期間
   不開」的 mutant 是否被抓到取決於隨機上電狀態 (硬體上非同步 reset 不需要時脈, 是等價 mutant) → CU 的 `core_icg_rst` 移除。
 - Verilator 會展開常數上界的迴圈, 並把 timing 程序呼叫的函式在每個呼叫點內嵌: NPU SS TB 新加的 `arb_lock` (2 × 2 × 6 次的
-  常數迴圈) 讓參考模型 `ref_exec` 被內嵌上百份, X1 主 initial 的 coroutine 單一 C++ 檔 85 MB、編譯超過 30 分鐘 → 迴圈上界改用
+  常數迴圈) 讓參考模型 `ref_exec` 被內嵌上百份, 舊 X1 主 initial 的 coroutine 單一 C++ 檔 85 MB、編譯超過 30 分鐘 → 迴圈上界改用
   執行期變數 (含 `ref_exec` 內的 N×N 迴圈)、`fill_all` 只留一個呼叫點 → 6.6 MB (`no_inline_task` 不支援引用模組變數的函式)。
-- Verilator 預設把產生的 C++ 併成「建置 job 數」個編譯單元: Max 的 538 MB C++ 在 JOBS=1 時變成單一編譯單元, 本機與
+- Verilator 預設把產生的 C++ 併成「建置 job 數」個編譯單元: NPU-200 的 538 MB C++ 在 JOBS=1 時變成單一編譯單元, 本機與
   CI runner 的編譯器都被 OOM 終止 → 一律 `--output-groups 64` (-j 4 峰值約 9.4 GB, 約 20 分鐘)。

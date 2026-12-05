@@ -388,7 +388,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       0:       return 16'd0;
       1:       return 16'd1;
       2, 3:    begin n_sweep++; return 16'(2 + n_sweep % (OUT - 1)); end   // 依序掃過 2..OUT (起點隨 seed): 每種長度都出現
-                                                     // (2 / 10: KV / MOE 命令佔掉部分命令後, Pro 的 127 種長度仍能掃完)
+                                                     // (2 / 10: KV / MOE 命令佔掉部分命令後, NPU-4 的 127 種長度仍能掃完)
       4:       return 16'(ur(2, OUT));
       5, 6, 7: return 16'(ur(OUT + 1, 4 * OUT));
       default: return 16'(ur(4 * OUT + 1, 6 * OUT));
@@ -956,7 +956,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       for (int w = 0; w < 20000 && !(cpl_valid && cpl_id == 8'(200)); w++) @(posedge clk);
       if (!(cpl_valid && cpl_id == 8'(200))) begin $display("ERROR: fill_all prime %0d not in output register", prime); n_err++; end
     end
-    // 迴圈上界用執行期變數: 常數上界時 Verilator 會展開迴圈 (X1 的 26 次展開讓產生的 C++ 達 85 MB, 編譯 > 30 分鐘)
+    // 迴圈上界用執行期變數: 常數上界時 Verilator 會展開迴圈 (舊 X1 的 26 次展開讓產生的 C++ 達 85 MB, 編譯 > 30 分鐘)
     nloop = NG + NDC + 4;
     for (int i = 0; i < nloop; i++) begin
       c = '0; c.id = 8'(i);
@@ -1037,7 +1037,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       end
   endtask
 
-  // directed: DMA 通道的埠選擇器鎖定 (npu_rr_lock; mutation rr_nolock 在 Nano 存活)。外部讀埠 grant 機率調低,
+  // directed: DMA 通道的埠選擇器鎖定 (npu_rr_lock; mutation rr_nolock 在 NPU-0 存活)。外部讀埠 grant 機率調低,
   // 讓通道在等待 grant 時另一個通道開始請求:
   //   偶數輪: LD A (→ 通道 0), 隔幾個 NOP 後 LD B (→ 通道 1): 通道 0 等待中、上次得主是 0, 通道 1 加入 (c_lock_0)
   //   奇數輪: 短 LD (→ 通道 0) 後長 LD (→ 通道 1), 再連續送短 LD: 通道 1 等待中、上次得主是 1, 通道 0 加入 (c_lock_1)
@@ -1180,7 +1180,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
   endtask
 
   // directed: DMA 長度 2..OUT 各一個 (LD / ST 交替, 隨機格式 / 2D), 讓 cg_dma.cp_n 的每個長度 bin 確定出現
-  // (Pro OUT = 128 時隨機產生容易漏掉幾個長度)
+  // (NPU-4 OUT = 128 時隨機產生容易漏掉幾個長度)
   task automatic len_sweep();
     npu_tile_cmd_t c;
     fp_t f;

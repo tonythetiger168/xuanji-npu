@@ -13,4 +13,4 @@ Xuanji NPU subsystem, split out of [xuanji-core](https://github.com/tonythetiger
 
 xuanji-core includes this repository as a git submodule at `ip/xuanji-npu`.
 
-Run a flow from the repository root, for example `bash dv/scripts/run_npu_cov.sh nano` (Verilator 5.052).
+Run a flow from the repository root, for example `bash dv/scripts/run_npu_cov.sh npu0` (configs: `npu0`, `npu1`, `npu4`, … see `dv/scripts/npu_cfg.sh`) (Verilator 5.052).

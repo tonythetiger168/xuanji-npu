@@ -2,13 +2,13 @@
 # NPU 檢查器的 mutation 測試 (每個產品組態): 每個 mutant 在 RTL 植入一個錯誤, 對應的 CRV + SVA 必須抓到 (killed)。
 # 存活的 mutant 代表檢查器有漏洞 (或是等價 mutant, 須說明)。
 #   npu_mma / npu_gemm_cu 的 mutant 以各自的 TB (該組態的 N) 執行; npu_l2_xbar / npu_core 的 mutant 以 npu_core_tb 執行。
-# 用法: dv/scripts/run_npu_mutation.sh <nano|x1|pro|all> [count=120]
+# 用法: dv/scripts/run_npu_mutation.sh <npu0|npu1|npu4|all> [count=120]
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 . dv/scripts/npu_cfg.sh
-CFG=${1:-x1}; NT=${2:-120}
+CFG=${1:-npu1}; NT=${2:-120}
 if [ "$CFG" = all ]; then
-  rc=0; for c in nano x1 pro; do bash "$0" $c "$NT" || rc=1; done; exit $rc
+  rc=0; for c in npu0 npu1 npu4; do bash "$0" $c "$NT" || rc=1; done; exit $rc
 fi
 npu_cfg "$CFG" || exit 1
 M=build/npu_mut_$CFG; rm -rf "$M"; mkdir -p "$M"
@@ -171,7 +171,7 @@ mut xb_ls_early   $XB "else if (idle[b] == IW'(LS_IDLE - 1)) begin" "else if (id
 # ---- npu_core ----
 # (CU 的 ICG 拿掉 !rst_n 在硬體上是等價 mutant: CU / npu_mma 的每個 flop 都是非同步 reset, reset 不需要時脈。
 #  v6.3.12 之前會被抓到, 是因為 Verilator 中 rst_n 從 0 開始時沒有 negedge 事件, 非同步 reset 只在 reset 期間有時脈沿時
-#  才生效 — 隨機上電狀態下結果看運氣 (Nano 存活、X1 / Pro 抓到)。仍保留 !rst_n 以符合共用規則, mutant 移除)
+#  才生效 — 隨機上電狀態下結果看運氣 (NPU-0 存活、舊 X1 / NPU-4 抓到)。仍保留 !rst_n 以符合共用規則, mutant 移除)
 mut core_cpl_hold  $CORE "wire cpl_load = (cpl_pend != '0) && (!cpl_valid || cpl_ready);" "wire cpl_load = (cpl_pend != '0);"  # 完成輸出不保持
 mut core_gate      $CORE "assign cu_en[i] = cu_busy[i] || cu_v[i];" "assign cu_en[i] = cu_busy[i];"              # 閘控未涵蓋分派拍
 mut core_dack      $CORE "assign cu_dack    = ~cpl_pend;" "assign cu_dack    = '1;"                              # 待回報槽未空就接受完成 (遺失)

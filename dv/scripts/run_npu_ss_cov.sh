@@ -5,15 +5,15 @@
 #   npu_core 子樹在 dv/scripts/run_npu_cov.sh 收斂 (此處仍帶著其 SVA 一起執行)。
 #   line / branch / expr / toggle / covergroup / SVA cover 套用 dv/npu/waivers*.txt 後要求 100%。
 # 需求: Verilator >= 5.052
-# 用法: dv/scripts/run_npu_ss_cov.sh <nano|x1|pro|all> [seeds=6] [batches=30]
+# 用法: dv/scripts/run_npu_ss_cov.sh <npu0|npu1|npu4|all> [seeds=6] [batches=30]
 # 選項 (環境變數; 同 run_npu_cov.sh): RESUME=1 (原始碼相同不重建、已 PASS 的執行不重跑)、ONLY=<regex> (只執行
 #   名稱符合者: s1 / rand2 / perf13 ...)、NOREPORT=1 (不合併 coverage)、REPORT_ONLY=1 (只合併已有的 cov_*.dat)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 . dv/scripts/npu_cfg.sh
-CFG=${1:-x1}; NS=${2:-6}; NBT=${3:-30}
+CFG=${1:-npu1}; NS=${2:-6}; NBT=${3:-30}
 if [ "$CFG" = all ]; then
-  rc=0; for c in nano x1 pro; do bash "$0" $c "$NS" "$NBT" || rc=1; done; exit $rc
+  rc=0; for c in npu0 npu1 npu4; do bash "$0" $c "$NS" "$NBT" || rc=1; done; exit $rc
 fi
 npu_cfg "$CFG"
 B=build/npu_ss_cov_$CFG; [ "${RESUME:-0}${REPORT_ONLY:-0}" = 00 ] && rm -rf "$B"; mkdir -p "$B"

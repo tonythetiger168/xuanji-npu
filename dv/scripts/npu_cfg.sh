@@ -4,11 +4,21 @@
 # TILE_OUT: NPU Subsystem DMA 在途上限 (外部讀取延遲 L 時吞吐量 = min(1, TILE_OUT / (L + 3)) line/拍)
 # MIN_UTIL: 效能回歸門檻 (大 K 的 MAC 利用率 %, 低於即失敗); 量測值見 docs/npu.md
 npu_cfg() {
+  # 名稱 = NPU-<T數> (1 GHz 峰值 INT8); 參數是每顆 die 的 NPU, DIES 只供 SoC 端參考 (見 rtl/npu/npu_products.sv)
+  DIES=1
   case "$1" in
-    nano) N=4;  NCU=1; NB=2;  DEPTH=512;  MIN_UTIL=95; TILE_OUT=32 ;;
-    x1)   N=8;  NCU=4; NB=4;  DEPTH=1024; MIN_UTIL=95; TILE_OUT=64 ;;
-    pro)  N=16; NCU=8; NB=16; DEPTH=1024; MIN_UTIL=95; TILE_OUT=128 ;;
-    max)  N=32; NCU=24; NB=32; DEPTH=1024; MIN_UTIL=78; TILE_OUT=128 ;;   # K 上限 958 (24 個命令同時放進 2 MiB L2)
-    *) echo "unknown NPU config '$1' (nano / x1 / pro / max)" >&2; return 1 ;;
+    npu0)    N=4;  NCU=1;  NB=2;  DEPTH=512;  MIN_UTIL=95; TILE_OUT=32 ;;              # CI 小組態 (原 X1-Nano)
+    npu1)    N=8;  NCU=8;  NB=8;  DEPTH=1024; MIN_UTIL=95; TILE_OUT=64 ;;              # Kestrel
+    npu4)    N=16; NCU=8;  NB=16; DEPTH=1024; MIN_UTIL=95; TILE_OUT=128 ;;             # Falcon (原 X1-Pro)
+    npu8)    N=16; NCU=16; NB=16; DEPTH=1024; MIN_UTIL=90; TILE_OUT=128 ;;             # Hawk
+    npu12)   N=16; NCU=24; NB=16; DEPTH=1024; MIN_UTIL=85; TILE_OUT=128 ;;             # Phoenix-E
+    npu16)   N=32; NCU=8;  NB=32; DEPTH=1024; MIN_UTIL=78; TILE_OUT=128 ;;             # Phoenix
+    npu32)   N=32; NCU=8;  NB=32; DEPTH=1024; MIN_UTIL=78; TILE_OUT=128; DIES=2 ;;     # Phoenix+
+    npu200)  N=32; NCU=24; NB=32; DEPTH=1024; MIN_UTIL=78; TILE_OUT=128; DIES=4 ;;     # Roc-E (每 die = 原 X1-Max; K 上限 958)
+    npu256)  N=32; NCU=32; NB=32; DEPTH=1024; MIN_UTIL=70; TILE_OUT=128; DIES=4 ;;     # Roc-C
+    npu512)  N=32; NCU=42; NB=32; DEPTH=1024; MIN_UTIL=70; TILE_OUT=128; DIES=6 ;;     # Roc-D
+    npu825)  N=32; NCU=51; NB=32; DEPTH=1024; MIN_UTIL=70; TILE_OUT=128; DIES=8 ;;     # Roc
+    npu2000) N=32; NCU=61; NB=32; DEPTH=1024; MIN_UTIL=70; TILE_OUT=128; DIES=16 ;;    # Garuda
+    *) echo "unknown NPU config '$1' (npu0 npu1 npu4 npu8 npu12 npu16 npu32 npu200 npu256 npu512 npu825 npu2000)" >&2; return 1 ;;
   esac
 }

@@ -22,12 +22,12 @@ module orca_npu_ss
   import npu_pkg::*;
 #(
   parameter int TILE_ID = 0,
-  parameter int N     = 8,              // 產品組態 (見 rtl/npu/npu_products.sv; 預設 Xuanji-X1)
+  parameter int N     = 8,              // 產品組態 (見 rtl/npu/npu_products.sv; 預設 N=8)
   parameter int NCU   = 4,
   parameter int NB    = 4,
   parameter int DEPTH = 1024,
   parameter int QD    = 8,              // tile 命令佇列深度 (2 的冪)
-  parameter int OUT   = 64,             // 每個 DMA 通道的在途上限 (見 npu_products.sv: Nano 32 / X1 64 / Pro 128 / Max 128)
+  parameter int OUT   = 64,             // 每個 DMA 通道的在途上限 (見 npu_products.sv: NPU-0 32 / NPU-1 64 / 其餘 128)
   parameter int NDC   = 2,              // DMA 通道數 (v6.3.13, npu_dma_mc; 不同通道的 DMA 命令可同時執行)
   // LLM 引擎 (v6.3.13, npu_llm_eng): KV 頁管理 — 實體頁數、序列數、每序列區塊數、每區塊 token 數、共享參考計數寬度;
   // MoE — expert 數上限、位置寬度 (每個命令的項目數 < 2^MOE_PW)、token 數寬度 (每個命令 < 2^MOE_TW 個 token)
@@ -83,6 +83,9 @@ module orca_npu_ss
   localparam int CQD = 4;                // npu_core 命令佇列深度
   localparam int CCAP = CQD + 4 * NCU + 1;
   localparam int OC_MAX = CCAP + NDC + 3;
+  if (OC_MAX > 255) begin : g_bad_ncu
+    $error("orca_npu_ss: 在途命令上限 OC_MAX 超過 8-bit 命令 ID (NCU 過大, 見 npu_products.sv)");
+  end
   localparam int OCW = $clog2(OC_MAX + 1);
   logic [OCW-1:0] oc;
   logic       nop_cv, vec_cv, llm_cv;    // NOP / VEC / LLM 完成槽 (DMA 的完成槽在 npu_dma_mc 內, 每個通道一個)

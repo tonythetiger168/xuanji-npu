@@ -4,7 +4,7 @@
 #   WAVES=1: 失敗的 seed (最多 WAVES_MAX 個, 預設 3) 以 --trace-fst 另外編譯的版本重跑, 波形存成 $B/wave_<seed>.fst。
 #   CDV=1: 每個 seed 都以 +cdv (coverage-driven) 執行 (只對 ss 有意義)。
 # 需求: Verilator >= 5.052
-# 用法: dv/scripts/run_npu_seeds.sh <core|ss> <nano|x1|pro|max> [seeds=1000] [batches=10]  (core: 命令數 = batches × 10)
+# 用法: dv/scripts/run_npu_seeds.sh <core|ss> <npu0|npu1|npu4|npu200|...> [seeds=1000] [batches=10]  (core: 命令數 = batches × 10)
 #   JOBS=平行執行數 (預設 nproc)
 set -uo pipefail
 cd "$(dirname "$0")/../.."
