@@ -13,7 +13,7 @@ npu_cfg() {
     npu8)    N=16; NCU=16; NB=16; DEPTH=1024; MIN_UTIL=90; TILE_OUT=128 ;;             # Hawk
     npu12)   N=16; NCU=24; NB=16; DEPTH=1024; MIN_UTIL=85; TILE_OUT=128 ;;             # Phoenix-E
     npu16)   N=32; NCU=8;  NB=32; DEPTH=1024; MIN_UTIL=78; TILE_OUT=128 ;;             # Phoenix
-    npu32)   N=32; NCU=8;  NB=32; DEPTH=1024; MIN_UTIL=78; TILE_OUT=128; DIES=2 ;;     # Phoenix+
+    npu32)   N=32; NCU=16; NB=32; DEPTH=1024; MIN_UTIL=78; TILE_OUT=128 ;;             # Phoenix+ (單 die)
     npu200)  N=32; NCU=24; NB=32; DEPTH=1024; MIN_UTIL=78; TILE_OUT=128; DIES=4 ;;     # Roc-E (每 die = 原 X1-Max; K 上限 958)
     npu256)  N=32; NCU=32; NB=32; DEPTH=1024; MIN_UTIL=70; TILE_OUT=128; DIES=4 ;;     # Roc-C
     npu512)  N=32; NCU=42; NB=32; DEPTH=1024; MIN_UTIL=70; TILE_OUT=128; DIES=6 ;;     # Roc-D

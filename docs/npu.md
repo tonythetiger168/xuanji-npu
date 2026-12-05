@@ -14,7 +14,7 @@
 | NPU-8 | Hawk v5.2 | 16×16 × 16 | 4 096 | 1 | 8.2 | 8.2 | 只有參數, 未跑 |
 | NPU-12 | Phoenix-E v6.1 | 16×16 × 24 | 6 144 | 1 | 12.3 | 12.3 | 只有參數, 未跑 |
 | NPU-16 | Phoenix v6.0 | 32×32 × 8 | 8 192 | 1 | 16.4 | 16.4 | 只有參數, 未跑 |
-| NPU-32 | Phoenix+ v6.2 | 32×32 × 8 | 8 192 | 2 | 16.4 | 32.8 | 需 SoC 多 die 分派 |
+| NPU-32 | Phoenix+ v6.2 (單 die) | 32×32 × 16 | 16 384 | 1 | 32.8 | 32.8 | 只有參數, 未跑 |
 | NPU-200 | Roc-E v7.1 | 32×32 × 24 (= 原 X1-Max) | 24 576 | 4 | 49.2 | 197 | 每 die: CI smoke + 本機 coverage; 需多 die |
 | NPU-256 | Roc-C v7.0c | 32×32 × 32 | 32 768 | 4 | 65.5 | 262 | 需多 die |
 | NPU-512 | Roc-D v7.0d | 32×32 × 42 | 43 008 | 6 | 86.0 | 516 | 需多 die |
@@ -24,7 +24,7 @@
 限制:
 - 每 die 的 CU 數上限 61: `orca_npu_ss` 的命令 ID 為 8 bit, 在途上限 OC_MAX = 4·NCU + 10 須 <= 255 (超過時 elaboration 報錯)。
   NPU-2000 因此用 61 個 CU (1 999 TOPS); 要更多需加寬命令 ID。
-- dies > 1 的產品要靠 SoC 端 (xuanji-core `rtl/soc`) 把命令分派到每顆 die; 目前那邊的雲端外殼只送到 die 0。
+- 多 die 從 NPU-200 開始。dies > 1 的產品要靠 SoC 端 (xuanji-core `rtl/soc`) 把命令分派到每顆 die; 目前那邊的雲端外殼只送到 die 0。
 - N=32 組態每個 CU 在 Verilator 約 1.2 GB, CI 只建 2 個 CU 跑 smoke (`run_npu_smoke.sh`); 完整 coverage / mutation 由 NPU-0 / 1 / 4 收斂。
 - 本文件以下「舊 X1」的量測是退役組態 (8×8 × 4 CU, 512 GOPS) 的歷史數據; NPU-1 的數字以 CI 為準。
 

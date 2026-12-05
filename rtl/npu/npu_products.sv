@@ -13,7 +13,7 @@
 //   NPU-8      Hawk v5.2                     16   16   16    1      8.2         8.2
 //   NPU-12     Phoenix-E v6.1                16   24   16    1     12.3        12.3
 //   NPU-16     Phoenix v6.0                  32    8   32    1     16.4        16.4
-//   NPU-32     Phoenix+ v6.2                 32    8   32    2     16.4        32.8
+//   NPU-32     Phoenix+ v6.2 (單 die)         32   16   32    1     32.8        32.8
 //   NPU-200    Roc-E v7.1   (每 die = 舊 X1-Max) 32  24  32    4     49.2       196.6
 //   NPU-256    Roc-C v7.0c                   32   32   32    4     65.5       262.1
 //   NPU-512    Roc-D v7.0d                   32   42   32    6     86.0       516.1
@@ -27,7 +27,7 @@ package npu_products_pkg;
   localparam npu_cfg_t NPU_8    = '{n: 16, ncu: 16, nb: 16, depth: 1024, dies: 1,  tile_out: 128};
   localparam npu_cfg_t NPU_12   = '{n: 16, ncu: 24, nb: 16, depth: 1024, dies: 1,  tile_out: 128};
   localparam npu_cfg_t NPU_16   = '{n: 32, ncu: 8,  nb: 32, depth: 1024, dies: 1,  tile_out: 128};  // L2 2 MiB
-  localparam npu_cfg_t NPU_32   = '{n: 32, ncu: 8,  nb: 32, depth: 1024, dies: 2,  tile_out: 128};
+  localparam npu_cfg_t NPU_32   = '{n: 32, ncu: 16, nb: 32, depth: 1024, dies: 1,  tile_out: 128};
   localparam npu_cfg_t NPU_200  = '{n: 32, ncu: 24, nb: 32, depth: 1024, dies: 4,  tile_out: 128};
   localparam npu_cfg_t NPU_256  = '{n: 32, ncu: 32, nb: 32, depth: 1024, dies: 4,  tile_out: 128};
   localparam npu_cfg_t NPU_512  = '{n: 32, ncu: 42, nb: 32, depth: 1024, dies: 6,  tile_out: 128};
