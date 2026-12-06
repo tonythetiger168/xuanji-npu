@@ -33,14 +33,14 @@ jobs:
         run: bash dv/scripts/lint.sh
 
 
-  # NPU 三款產品組態 (Xuanji-X1-Nano / X1 / X1-Pro): 各自的 CRV + SVA + coverage 100% (含效能門檻) 與 mutation 測試
+  # NPU 三個 CI 組態 (NPU-0 / NPU-1 / NPU-4): 各自的 CRV + SVA + coverage 100% (含效能門檻) 與 mutation 測試
   npu:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240   # pro: FP8/BF16 後 coverage ~51 分 + mutation (103 個) 超過 150 分
+    timeout-minutes: 240   # npu4: FP8/BF16 後 coverage ~51 分 + mutation (103 個) 超過 150 分
     strategy:
       fail-fast: false
       matrix:
-        cfg: [nano, x1, pro]
+        cfg: [npu0, npu1, npu4]
     steps:
       - uses: actions/checkout@v4
       - name: Cache Verilator v5.052
@@ -61,11 +61,11 @@ jobs:
   # NPU Subsystem (npu_core + DMA + 命令前端): 三款組態各自 coverage 100% + DMA 吞吐量 + mutation
   npu-ss:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240   # pro: FP8/BF16 後 6 個 seed 約 2.5 小時
+    timeout-minutes: 240   # npu4: FP8/BF16 後 6 個 seed 約 2.5 小時
     strategy:
       fail-fast: false
       matrix:
-        cfg: [nano, x1, pro]
+        cfg: [npu0, npu1, npu4]
     steps:
       - uses: actions/checkout@v4
       - name: Cache Verilator v5.052
@@ -84,11 +84,11 @@ jobs:
   # 組態 × 6 片 (SHARD=i/6: 第 k 個 mutant 屬於第 k mod 6 片), 每片都必須全部抓到
   npu-ss-mut:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 240   # npu4 第 2 片在 main 上 105–137 分, 150 分時約 4 成被逾時取消 (main 9dab189 同樣)
     strategy:
       fail-fast: false
       matrix:
-        cfg: [nano, x1, pro]
+        cfg: [npu0, npu1, npu4]
         shard: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
@@ -102,10 +102,10 @@ jobs:
           bash ci/install_verilator.sh v5.052
           echo "$HOME/verilator-v5.052/bin" >> "$GITHUB_PATH"
       - name: Mutation test (${{ matrix.cfg }}, shard ${{ matrix.shard }} / 6)
-        run: SHARD=${{ matrix.shard }}/6 JOBS=4 bash dv/scripts/run_npu_ss_mutation.sh ${{ matrix.cfg }}   # 預設 20 batch (12 batch 時 X1 的 arb_fixed 存活)
+        run: SHARD=${{ matrix.shard }}/6 JOBS=4 bash dv/scripts/run_npu_ss_mutation.sh ${{ matrix.cfg }}   # 預設 20 batch (12 batch 時舊 X1 的 arb_fixed 存活)
 
-  # Xuanji-X1-Max: 前端記憶體 ~9 GB、單一測試 >30 分鐘, 標準 runner 跑不完 coverage closure。
-  # CI 只做 max 的編譯 (無 coverage, 加 swap, 只建 2 個 CU) + 短 smoke; 100% coverage / mutation 由 nano/x1/pro 負責
+  # N=32 組態 (NPU-16 以上): 前端記憶體 ~9 GB、單一測試 >30 分鐘, 標準 runner 跑不完 coverage closure。
+  # CI 只做 npu200 的編譯 (無 coverage, 加 swap, 只建 2 個 CU) + 短 smoke; 100% coverage / mutation 由 npu0/npu1/npu4 負責
   # (同一份參數化 RTL)。
   npu-max-smoke:
     runs-on: ubuntu-24.04
@@ -114,7 +114,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Add swap
         run: |
-          # 無 coverage 的 max smoke 建置 (MAX_SMOKE_NCU=2 個 CU, 見 run_npu_smoke.sh) 約 2.5 GB; 多墊 4 GB swap 防尖峰 (放 /mnt 臨時碟, 不占根目錄空間)
+          # 無 coverage 的 npu200 smoke 建置 (MAX_SMOKE_NCU=2 個 CU, 見 run_npu_smoke.sh) 約 2.5 GB; 多墊 4 GB swap 防尖峰 (放 /mnt 臨時碟, 不占根目錄空間)
           d=/mnt; [ -w /mnt ] || d=$HOME
           sudo fallocate -l 4G $d/swapfile2 && sudo chmod 600 $d/swapfile2
           sudo mkswap $d/swapfile2 && sudo swapon $d/swapfile2
@@ -128,10 +128,10 @@ jobs:
         run: |
           bash ci/install_verilator.sh v5.052
           echo "$HOME/verilator-v5.052/bin" >> "$GITHUB_PATH"
-      - name: npu_core max build + smoke
-        run: JOBS=2 bash dv/scripts/run_npu_smoke.sh core max
-      - name: npu_ss max build + smoke
-        run: JOBS=2 bash dv/scripts/run_npu_smoke.sh ss max
+      - name: npu_core npu200 (N=32) build + smoke
+        run: JOBS=2 bash dv/scripts/run_npu_smoke.sh core npu200
+      - name: npu_ss npu200 (N=32) build + smoke
+        run: JOBS=2 bash dv/scripts/run_npu_smoke.sh ss npu200
 
   # 共用浮點函式庫: 位元精確向量 + coverage 100% + mutation
   fp:
@@ -172,8 +172,8 @@ jobs:
         run: bash dv/scripts/run_npu_llm.sh 4 400
       - name: NPU LLM engine mutation
         run: bash dv/scripts/run_npu_llm_mutation.sh
-      - name: NPU LLM end-to-end (paged attention KV / MoE layer vs numpy, X1)
-        run: bash dv/scripts/run_npu_llm_e2e.sh x1 3
+      - name: NPU LLM end-to-end (paged attention KV / MoE layer vs numpy, NPU-1)
+        run: bash dv/scripts/run_npu_llm_e2e.sh npu1 3
 
   # 形式驗證: SymbiYosys k-induction 證明 + 形式 mutation (植入錯誤的 RTL 必須無法證明)
   formal:

@@ -4,10 +4,8 @@
 
 // npu_core: NCU 個 GEMM 計算單元 (各含 N×N npu_mma) + NB bank 的共用 L2 + 命令佇列 / 分派 / 完成佇列。
 //
-// 產品組態 (見 docs/npu.md; rtl/legacy/ai/npu_cfg_pkg.sv):
-//   Xuanji-X1-Nano  N=4,  NCU=1, NB=2   16   MAC/拍
-//   Xuanji-X1       N=8,  NCU=4, NB=4   256  MAC/拍
-//   Xuanji-X1-Pro   N=16, NCU=8, NB=16  2048 MAC/拍
+// 產品組態: NPU-<T數> (NPU-0 / 1 / 4 / 8 / 12 / 16 / 32 / 200 / 256 / 512 / 825 / 2000), 參數表見 rtl/npu/npu_products.sv
+//   與 docs/npu.md; 峰值 MAC/拍 = N² × NCU。
 //
 // host 介面:
 //   命令: cmd_valid / cmd_ready + {id, A / B / C line 位址, K, 有號性, 累加} (語意見 npu_gemm_cu), 先進 QD 項佇列,
@@ -28,7 +26,7 @@ module npu_core
   parameter int NB    = 4,
   parameter int DEPTH = 1024,          // 每個 bank 的 line 數
   parameter int QD    = 4,             // 命令佇列深度 (2 的冪)
-  parameter int LS_IDLE = 64,          // L2 bank 閒置幾拍後進入 SRAM light sleep (0 = 不睡; 見 npu_l2_xbar; 32 時 Pro 的利用率掉到 92.9%)
+  parameter int LS_IDLE = 64,          // L2 bank 閒置幾拍後進入 SRAM light sleep (0 = 不睡; 見 npu_l2_xbar; 32 時 NPU-4 的利用率掉到 92.9%)
   parameter int LS_WAKE = 2            // light sleep 喚醒拍數
 )(
   input  logic clk, rst_n,

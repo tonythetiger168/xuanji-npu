@@ -1,15 +1,15 @@
 #!/bin/bash
 # NPU Subsystem 檢查器的 mutation 測試 (每個產品組態): 每個 mutant 在 orca_npu_ss / npu_dma 植入一個錯誤,
 # npu_ss_tb (參考模型比對 + SVA) 必須抓到 (killed)。npu_core 子樹的 mutant 見 run_npu_mutation.sh。
-# 用法: dv/scripts/run_npu_ss_mutation.sh <nano|x1|pro|all> [batches=20]   (ONLY=<regex>: 只跑名稱相符的 mutant)
+# 用法: dv/scripts/run_npu_ss_mutation.sh <npu0|npu1|npu4|all> [batches=20]   (ONLY=<regex>: 只跑名稱相符的 mutant)
 #   SHARD=i/n: 只跑第 i 片 (0 <= i < n; 依出現順序第 k 個 mutant 屬於第 (k mod n) 片)。CI 以組態 × 分片的 matrix 執行,
 #   每片的 mutant 都必須被抓到 (分片聯集 = 全部 mutant)。
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 . dv/scripts/npu_cfg.sh
-CFG=${1:-x1}; NBT=${2:-20}
+CFG=${1:-npu1}; NBT=${2:-20}
 if [ "$CFG" = all ]; then
-  rc=0; for c in nano x1 pro; do bash "$0" $c "$NBT" || rc=1; done; exit $rc
+  rc=0; for c in npu0 npu1 npu4; do bash "$0" $c "$NBT" || rc=1; done; exit $rc
 fi
 npu_cfg "$CFG" || exit 1
 SH_I=0; SH_N=1
