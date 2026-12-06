@@ -14,9 +14,9 @@ npu_cfg() {
     npu12)   N=16; NCU=24; NB=16; DEPTH=1024; MIN_UTIL=85; TILE_OUT=128 ;;             # Phoenix-E
     npu16)   N=32; NCU=8;  NB=32; DEPTH=1024; MIN_UTIL=78; TILE_OUT=128 ;;             # Phoenix
     npu32)   N=32; NCU=16; NB=32; DEPTH=1024; MIN_UTIL=78; TILE_OUT=128 ;;             # Phoenix+ (單 die)
-    npu200)  N=32; NCU=24; NB=32; DEPTH=1024; MIN_UTIL=78; TILE_OUT=128; DIES=4 ;;     # Roc-E (每 die = 原 X1-Max; K 上限 958)
-    npu256)  N=32; NCU=32; NB=32; DEPTH=1024; MIN_UTIL=70; TILE_OUT=128; DIES=4 ;;     # Roc-C
-    npu512)  N=32; NCU=42; NB=32; DEPTH=1024; MIN_UTIL=70; TILE_OUT=128; DIES=6 ;;     # Roc-D
+    npu200)  N=32; NCU=48; NB=32; DEPTH=1024; MIN_UTIL=70; TILE_OUT=128; DIES=2 ;;     # Roc-E (共用運算 die, 啟用 48 CU)
+    npu256)  N=32; NCU=61; NB=32; DEPTH=1024; MIN_UTIL=70; TILE_OUT=128; DIES=2 ;;     # Roc-C
+    npu512)  N=32; NCU=61; NB=32; DEPTH=1024; MIN_UTIL=70; TILE_OUT=128; DIES=4 ;;     # Roc-D
     npu825)  N=32; NCU=51; NB=32; DEPTH=1024; MIN_UTIL=70; TILE_OUT=128; DIES=8 ;;     # Roc
     npu2000) N=32; NCU=61; NB=32; DEPTH=1024; MIN_UTIL=70; TILE_OUT=128; DIES=16 ;;    # Garuda
     *) echo "unknown NPU config '$1' (npu0 npu1 npu4 npu8 npu12 npu16 npu32 npu200 npu256 npu512 npu825 npu2000)" >&2; return 1 ;;

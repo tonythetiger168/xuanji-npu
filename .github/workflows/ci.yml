@@ -84,7 +84,7 @@ jobs:
   # 組態 × 6 片 (SHARD=i/6: 第 k 個 mutant 屬於第 k mod 6 片), 每片都必須全部抓到
   npu-ss-mut:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 240   # npu4 第 2 片在 main 上 105–137 分, 150 分時約 4 成被逾時取消 (main 9dab189 同樣)
     strategy:
       fail-fast: false
       matrix:
@@ -104,7 +104,7 @@ jobs:
       - name: Mutation test (${{ matrix.cfg }}, shard ${{ matrix.shard }} / 6)
         run: SHARD=${{ matrix.shard }}/6 JOBS=4 bash dv/scripts/run_npu_ss_mutation.sh ${{ matrix.cfg }}   # 預設 20 batch (12 batch 時舊 X1 的 arb_fixed 存活)
 
-  # N=32 組態 (NPU-16 以上, 例如 NPU-200 的每顆 die): 前端記憶體 ~9 GB、單一測試 >30 分鐘, 標準 runner 跑不完 coverage closure。
+  # N=32 組態 (NPU-16 以上): 前端記憶體 ~9 GB、單一測試 >30 分鐘, 標準 runner 跑不完 coverage closure。
   # CI 只做 npu200 的編譯 (無 coverage, 加 swap, 只建 2 個 CU) + 短 smoke; 100% coverage / mutation 由 npu0/npu1/npu4 負責
   # (同一份參數化 RTL)。
   npu-max-smoke:

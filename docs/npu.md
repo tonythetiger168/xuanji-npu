@@ -15,16 +15,18 @@
 | NPU-12 | Phoenix-E v6.1 | 16×16 × 24 | 6 144 | 1 | 12.3 | 12.3 | 只有參數, 未跑 |
 | NPU-16 | Phoenix v6.0 | 32×32 × 8 | 8 192 | 1 | 16.4 | 16.4 | 只有參數, 未跑 |
 | NPU-32 | Phoenix+ v6.2 (單 die) | 32×32 × 16 | 16 384 | 1 | 32.8 | 32.8 | 只有參數, 未跑 |
-| NPU-200 | Roc-E v7.1 | 32×32 × 24 (= 原 X1-Max) | 24 576 | 4 | 49.2 | 197 | 每 die: CI smoke + 本機 coverage; 需多 die |
-| NPU-256 | Roc-C v7.0c | 32×32 × 32 | 32 768 | 4 | 65.5 | 262 | 需多 die |
-| NPU-512 | Roc-D v7.0d | 32×32 × 42 | 43 008 | 6 | 86.0 | 516 | 需多 die |
+| NPU-200 | Roc-E v7.1 | 32×32 × 48 | 49 152 | 2 | 98.3 | 197 | 需多 die |
+| NPU-256 | Roc-C v7.0c | 32×32 × 61 | 62 464 | 2 | 124.9 | 250 | 需多 die |
+| NPU-512 | Roc-D v7.0d | 32×32 × 61 | 62 464 | 4 | 124.9 | 500 | 需多 die |
 | NPU-825 | Roc v7.0 | 32×32 × 51 | 52 224 | 8 | 104.4 | 836 | 需多 die |
 | NPU-2000 | Garuda v7.2 | 32×32 × 61 | 62 464 | 16 | 124.9 | 1 999 | 需多 die |
 
 限制:
 - 每 die 的 CU 數上限 61: `orca_npu_ss` 的命令 ID 為 8 bit, 在途上限 OC_MAX = 4·NCU + 10 須 <= 255 (超過時 elaboration 報錯)。
   NPU-2000 因此用 61 個 CU (1 999 TOPS); 要更多需加寬命令 ID。
-- 多 die 從 NPU-200 開始。dies > 1 的產品要靠 SoC 端 (xuanji-core `rtl/soc`) 把命令分派到每顆 die; 目前那邊的雲端外殼只送到 die 0。
+- 多 die 從 NPU-200 開始, 全部共用同一顆運算 die (N=32、實體 61 個 CU), 依啟用的 CU 數分級; 表中「每 die」是啟用的 CU。
+  NPU-256 / NPU-512 在 1 GHz 下略低於名稱 (250 / 500 TOPS), 提高時脈或改名待定。
+- dies > 1 的產品要靠 SoC 端 (xuanji-core `rtl/soc`) 把命令分派到每顆 die; 目前那邊的雲端外殼只送到 die 0。
 - N=32 組態每個 CU 在 Verilator 約 1.2 GB, CI 只建 2 個 CU 跑 smoke (`run_npu_smoke.sh`); 完整 coverage / mutation 由 NPU-0 / 1 / 4 收斂。
 - 本文件以下「舊 X1」的量測是退役組態 (8×8 × 4 CU, 512 GOPS) 的歷史數據; NPU-1 的數字以 CI 為準。
 
@@ -75,7 +77,7 @@ CI 以 95% 作為效能回歸門檻 (`dv/scripts/npu_cfg.sh`)。
 
 (單一波次的數字不變: 第一個命令的開銷沒有前一個命令可以重疊。)
 
-NPU-200 (每 die) (N=32, NCU=24, NB=32; `npu_cfg npu200`; v6.3.12 量測, 同一 TB):
+原 X1-Max (N=32, NCU=24, NB=32; v6.3.12 量測, 同一 TB; 現在的 `npu_cfg npu200` 是 48 CU, 尚未重新量測):
 
 | K | 單一波次 | 連續 8 輪 |
 |---|---|---|
@@ -87,12 +89,12 @@ N=32 的小 K 受 C 寫回限制: 一個 tile 的 C 是 64 個 line (4 KiB), K=6
 line, 24 個 CU 共用 32 個 bank 的單一寫入埠 — 寫回時間比計算長, 重疊遮不住。功能: `npu_core_tb` (seed 1, 450 個命令)
 errors = 0。
 
-NPU-200 (每 die) 的 NPU coverage 收斂 (v6.3.12, 本機; `run_npu_cov.sh npu200 4 200` 的全部 23 個執行, 以 `RESUME=1 NOREPORT=1 ONLY=...`
+原 X1-Max 的 NPU coverage 收斂 (v6.3.12, 本機; 當時的 `run_npu_cov.sh max 4 200` 的全部 23 個執行, 以 `RESUME=1 NOREPORT=1 ONLY=...`
 分成多個行程並行, 最後 `REPORT_ONLY=1` 合併): line 100% (51)、branch 100% (106)、expr 100% (686)、toggle 100% (623 802,
 3 個 [C] 豁免)、covergroup 100% (243, 6 個 [C] 豁免)、SVA cover 100% (50); 豁免見 `dv/npu/waivers_max.txt`。
 core TB 每個 seed (200 命令) 約 2 小時 20 分、約 3.9 GB 記憶體 (4 個同時執行會超過 15 GB 而被 OOM 終止), 所以 CI 只做
-NPU-200 的建置 + smoke (`npu-max-smoke`), 收斂在本機分段執行。效能: K=958 單一波次 81.0% (門檻 78%)、K=64 22.1%、K=256 53.8%
-(K=1024 受 slot 上限 958 限制, 與 K=958 相同)。NPU-200 的 mutation 尚未執行 (每個 mutant 重建約 20 分鐘)。
+N=32 組態在 CI 只做建置 + smoke (`npu-max-smoke`, 以 npu200 的參數), 收斂在本機分段執行。效能: K=958 單一波次 81.0% (門檻 78%)、K=64 22.1%、K=256 53.8%
+(K=1024 受 slot 上限 958 限制, 與 K=958 相同)。N=32 組態的 mutation 尚未執行 (每個 mutant 重建約 20 分鐘)。
 
 **尚未具備** (列為下一步, 不對外宣稱): BF16 / FP8、稀疏、卷積 / attention 專用資料流、SoC 的 APB 互連與 NoC / DRAM 連接
 (NPU Subsystem 在 SoC 頂層的命令與外部記憶體埠目前接死)、編譯器 / runtime。
@@ -124,7 +126,7 @@ npu_core 加上命令前端與 DMA, 成為可以直接下命令的子系統 (由
   (例如 GEMM 執行時 DMA 載入下一批資料); 軟體須保證並行命令的 L2 / 外部區域不重疊, 否則設 `wt`。
 - 完成順序不保證與命令順序相同。
 - **DMA 吞吐量**: 每拍 1 line (64 B); 外部讀取延遲 L 拍時為 min(1, OUT / (L + 3)) line/拍, OUT = 在途上限
-  (v6.3.13: NPU-0 32 / 舊 X1 64 / NPU-4 128 / NPU-200 128; 之前 16 / 32 / 64 / 128)。量測 (`npu_ss_tb +perf_dma=L`) 見下表。
+  (v6.3.13: NPU-0 32 / 舊 X1 64 / NPU-4 128 / 原 X1-Max 128; 之前 16 / 32 / 64 / 128)。量測 (`npu_ss_tb +perf_dma=L`) 見下表。
   解碼 LD 每個外部 line 寫 2 個 L2 line, 外部只需 0.5 line/拍就能讓 L2 寫入滿速。
 
 ### DMA 引擎 `npu_dma` (v6.3.13)
@@ -475,5 +477,5 @@ L2 SRAM 陣列 (`u_l2.mem`) 超過 toggle 寬度上限, 不量 toggle (儲存陣
 - Verilator 會展開常數上界的迴圈, 並把 timing 程序呼叫的函式在每個呼叫點內嵌: NPU SS TB 新加的 `arb_lock` (2 × 2 × 6 次的
   常數迴圈) 讓參考模型 `ref_exec` 被內嵌上百份, 舊 X1 主 initial 的 coroutine 單一 C++ 檔 85 MB、編譯超過 30 分鐘 → 迴圈上界改用
   執行期變數 (含 `ref_exec` 內的 N×N 迴圈)、`fill_all` 只留一個呼叫點 → 6.6 MB (`no_inline_task` 不支援引用模組變數的函式)。
-- Verilator 預設把產生的 C++ 併成「建置 job 數」個編譯單元: NPU-200 的 538 MB C++ 在 JOBS=1 時變成單一編譯單元, 本機與
+- Verilator 預設把產生的 C++ 併成「建置 job 數」個編譯單元: 原 X1-Max (24 CU) 的 538 MB C++ 在 JOBS=1 時變成單一編譯單元, 本機與
   CI runner 的編譯器都被 OOM 終止 → 一律 `--output-groups 64` (-j 4 峰值約 9.4 GB, 約 20 分鐘)。
