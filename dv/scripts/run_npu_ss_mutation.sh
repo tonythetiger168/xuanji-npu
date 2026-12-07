@@ -15,7 +15,7 @@ npu_cfg "$CFG" || exit 1
 SH_I=0; SH_N=1
 if [ -n "${SHARD:-}" ]; then
   SH_I=${SHARD%/*}; SH_N=${SHARD#*/}
-  [[ $SH_I =~ ^[0-9]+$ && $SH_N =~ ^[0-9]+$ ]] && [ "$SH_N" -ge 1 ] && [ "$SH_I" -lt "$SH_N" ] || { echo "bad SHARD=$SHARD"; exit 1; }
+  [[ $SHARD =~ ^(0|[1-9][0-9]{0,3})/([1-9][0-9]{0,3})$ ]] && [ "$SH_N" -ge 1 ] && [ "$SH_I" -lt "$SH_N" ] || { echo "bad SHARD=$SHARD"; exit 1; }
 fi
 M=build/npu_ss_mut_$CFG${SHARD:+_${SH_I}of${SH_N}}; rm -rf "$M"; mkdir -p "$M"
 echo "##### NPU subsystem mutation $CFG: N=$N NCU=$NCU NB=$NB${SHARD:+ (shard $SH_I / $SH_N)}"
@@ -25,8 +25,8 @@ FP="rtl/fp/fp_add.sv rtl/fp/fp_mul.sv rtl/fp/fp_narrow.sv rtl/fp/fp_widen.sv rtl
 surv=0; nk=0; nt=0; mi=0
 mut() {   # name file old new
   local n=$1 f=$2
-  [ -n "${ONLY:-}" ] && ! [[ $n =~ ^(${ONLY})$ ]] && return   # ONLY=<regex>: 只跑名稱相符的 mutant
-  mi=$((mi + 1)); [ $(( (mi - 1) % SH_N )) -eq "$SH_I" ] || return   # SHARD: 不屬於本片
+  mi=$((mi + 1)); [ $(( (mi - 1) % SH_N )) -eq "$SH_I" ] || return   # 固定原始分片編號
+  [ -n "${ONLY:-}" ] && ! [[ $n =~ ^(${ONLY})$ ]] && return   # ONLY 在分片內篩選
   python3 - "$3" "$4" "$M/$n.sv" "$f" <<'PY' || { echo "$n: pattern not found"; surv=1; return; }
 import sys
 o, nw, out, f = sys.argv[1:5]
@@ -43,19 +43,30 @@ PY
     rtl/npu/npu_gemm_cu.sv dv/npu/npu_gemm_cu_sva.sv rtl/npu/npu_l2_xbar.sv dv/npu/npu_l2_xbar_sva.sv \
     rtl/npu/npu_core.sv dv/npu/npu_core_sva.sv $dma $rr $mc $tile rtl/npu/npu_kv_pager.sv rtl/npu/npu_moe_disp.sv rtl/npu/npu_llm_eng.sv dv/npu/npu_ss_sva.sv dv/npu/npu_ss_e2e_sva.sv dv/npu/npu_ss_tb.sv \
     --top-module npu_ss_tb > "$M/$n.build" 2>&1 || { echo "$n: BUILD FAIL"; rm -rf "$M/$n.obj"; surv=1; return; }
-  timeout 1800 "$M/$n.obj/Vnpu_ss_tb" +seed=7 +batches=$NBT +no_big > "$M/$n.log" 2>&1
-  # 全 0 上電通過時, 再以隨機上電狀態 (未 reset 的儲存為隨機值) 執行
-  grep -q "TB PASS" "$M/$n.log" && ! grep -q "Assertion failed" "$M/$n.log" \
-    && timeout 1800 "$M/$n.obj/Vnpu_ss_tb" +seed=9 +batches=$NBT +no_big +verilator+rand+reset+2 +verilator+seed+2 > "$M/$n.log" 2>&1
-  # 再一個隨機上電樣本 (短): 不同的上電狀態讓「reset 期間閘控時脈」類 mutant 不依賴單一 seed 的運氣
-  grep -q "TB PASS" "$M/$n.log" && ! grep -q "Assertion failed" "$M/$n.log" \
-    && timeout 600 "$M/$n.obj/Vnpu_ss_tb" +seed=11 +batches=2 +no_big +verilator+rand+reset+2 +verilator+seed+3 > "$M/$n.log" 2>&1
+  local seed cap batches rc verdict kind reason log
+  local -a extra
+  for seed in 7 9 11; do
+    cap=1800; batches=$NBT; extra=()
+    case "$seed" in
+      9) extra=(+verilator+rand+reset+2 +verilator+seed+2) ;;
+      11) cap=600; batches=2; extra=(+verilator+rand+reset+2 +verilator+seed+3) ;;
+    esac
+    log="$M/$n.seed$seed.log"
+    rc=0
+    timeout "$cap" "$M/$n.obj/Vnpu_ss_tb" "+seed=$seed" "+batches=$batches" +no_big "${extra[@]}" > "$log" 2>&1 || rc=$?
+    printf '%s\n' "$rc" > "$M/$n.seed$seed.rc" || { surv=1; return; }
+    if ! verdict=$(python3 dv/scripts/classify_ss_mutation.py "$rc" "$log"); then
+      echo "$n: CLASSIFIER FAIL (seed=$seed rc=$rc log=$log)"; surv=1; break
+    fi
+    IFS=$'\t' read -r kind reason <<< "$verdict"
+    printf '%s: seed=%s rc=%s %s (%s) [%s]\n' "$n" "$seed" "$rc" "$kind" "$reason" "$log"
+    case "$kind" in
+      pass) if [ "$seed" -eq 11 ]; then echo "$n: SURVIVED"; surv=1; fi ;;
+      kill) nk=$((nk + 1)); break ;;
+      *) surv=1; break ;;
+    esac
+  done
   rm -rf "$M/$n.obj"
-  if grep -q "TB PASS" "$M/$n.log" && ! grep -q "Assertion failed" "$M/$n.log"; then
-    echo "$n: SURVIVED"; surv=1
-  else
-    nk=$((nk + 1)); echo "$n: killed ($(grep -m1 -oE 'MISMATCH [A-Za-z0-9]*|u_[a-z_]*sva\.[A-Za-z_.0-9\[\]]*|ERROR: [a-z_ ]*' "$M/$n.log"))"
-  fi
 }
 # ---- orca_npu_ss ----
 mut dma_icg_rst  $MC ".en(c_busy[i] || c_take[i] || !rst_n)" ".en(c_busy[i] || c_take[i])"          # reset 期間 DMA 通道時脈關閉 (隨機上電時不清除)
@@ -148,5 +159,9 @@ mut arb_nolock_w $ARB "wire  w_sel  = w_lock ? w_own : w_pick;" "wire  w_sel  = 
 mut arb_gnt_both $ARB "assign rd_gnt    = {m_rd_gnt && r_sel, m_rd_gnt && !r_sel} & rd_req;" "assign rd_gnt    = {m_rd_gnt, m_rd_gnt} & rd_req;"   # grant 給兩個
 mut arb_wdata    $ARB "assign m_wr_data = wr_data[w_sel];" "assign m_wr_data = wr_data[0];"                                          # 寫資料取錯主端
 mut arb_fixed    $ARB "wire  w_pick = (wr_req == 2'b11) ? !w_last : wr_req[1];" "wire  w_pick = wr_req[1];"                            # 固定優先權
+if [ "$nt" -eq 0 ]; then
+  echo "ERROR: no mutations executed (ONLY=${ONLY:-all}, SHARD=${SHARD:-all})" >&2
+  exit 1
+fi
 echo "=== $CFG: $nk / $nt mutants killed"
 [ "$surv" -eq 0 ] || exit 1
