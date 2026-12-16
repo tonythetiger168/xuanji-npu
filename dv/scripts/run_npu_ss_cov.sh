@@ -73,9 +73,9 @@ done
 fi
 if [ "${NOREPORT:-0}" = 1 ]; then [ "$fail" -eq 0 ] && echo "##### $CFG runs PASS (report skipped)" && exit 0; echo "##### $CFG FAIL"; exit 1; fi
 W=$B/waivers.txt; cat dv/npu/waivers_ss.txt dv/npu/waivers_ss_$CFG.txt > "$W" 2>/dev/null || true
-echo "=== RTL structural coverage (module-level; line / branch / expr / toggle)"
+echo "=== RTL structural coverage (module-level; line / branch / expr / toggle)"   # NXP > 1: npu_dma_mc 不用 npu_rr_lock
 python3 dv/scripts/cov_report.py "$B"/cov_*.dat --by-module --rtl '^rtl/(npu/(orca_npu_ss|npu_dma|npu_dma_mc|npu_rr_lock|npu_l2_arb2)|common/clock_gate)' --expect rtl/npu/orca_npu_ss.sv --expect rtl/npu/npu_dma.sv \
-  --expect rtl/npu/npu_l2_arb2.sv --expect rtl/npu/npu_dma_mc.sv --expect rtl/npu/npu_rr_lock.sv \
+  --expect rtl/npu/npu_l2_arb2.sv --expect rtl/npu/npu_dma_mc.sv $([ "$NXP" = 1 ] && echo --expect rtl/npu/npu_rr_lock.sv) \
   --waivers "$W" --require 100 --list "${LIST:-40}" || fail=1
 echo "=== functional coverage (covergroup) + SVA cover (user)"
 python3 dv/scripts/cov_report.py "$B"/cov_*.dat --by-module --rtl '^dv/npu/npu_(ss|ss_e2e|l2_arb2|rr_lock)_sva' --types covergroup,user \
