@@ -6,3 +6,10 @@ coverage.dat
 coverage.info
 *.bundle
 dv/out_*
+# dv/scripts/run_formal.sh 產生的檔案 (sv2v 轉出的 .v 與 sby 工作目錄)
+formal/*/*.v
+formal/*/*_prove/
+formal/*/*_cover/
+formal/*/*_bmc/
+formal/*/sby_run.log
+build/
