@@ -16,6 +16,9 @@
 // 完成 (cpl_valid / cpl_ready + cpl_id): 輸出暫存, 等待 ready 期間保持; 來源 (GEMM / DMA / NOP)
 //   (GEMM / DMA / VEC / NOP / LLM) round-robin 進入。完成順序不保證與命令順序相同 (wt 只約束分派)。irq = cpl_valid (level)。
 // 外部記憶體埠: 見 npu_dma (64 B line, 讀回應依序且無回壓)。
+//   NXP (v6.3.17, 外部埠加寬): 1 = 所有 DMA 通道共用一組外部埠 (64 B/拍); NDC = 每個 DMA 通道各一組外部埠與一條自己的
+//   L2 host 路徑 (npu_core 的 host 埠 j), 總頻寬 NDC × 64 B/拍 (例: NDC = NXP = 4 時 1.25 GHz 下 320 GB/s)。
+//   埠 0 仍與向量引擎 / LLM 引擎共用 host 埠 0; 埠 j >= 1 只屬於 DMA 通道 j。各埠的讀回應依該埠的請求順序。
 // 效能計數: npu_core 的 perf_busy / perf_steps 直通。
 // 低功耗: DMA 每個通道一個 ICG (閒置停止時脈); 向量引擎、LLM 引擎各一個 ICG; npu_core 內每個 CU 一個 ICG。
 module orca_npu_ss
@@ -29,6 +32,7 @@ module orca_npu_ss
   parameter int QD    = 8,              // tile 命令佇列深度 (2 的冪)
   parameter int OUT   = 64,             // 每個 DMA 通道的在途上限 (見 npu_products.sv: Nano 32 / X1 64 / Pro 128 / Max 128)
   parameter int NDC   = 2,              // DMA 通道數 (v6.3.13, npu_dma_mc; 不同通道的 DMA 命令可同時執行)
+  parameter int NXP   = 1,              // 外部記憶體埠數 (v6.3.17): 1 (共用) 或 NDC (每個 DMA 通道一組)
   // LLM 引擎 (v6.3.13, npu_llm_eng): KV 頁管理 — 實體頁數、序列數、每序列區塊數、每區塊 token 數、共享參考計數寬度;
   // MoE — expert 數上限、位置寬度 (每個命令的項目數 < 2^MOE_PW)、token 數寬度 (每個命令 < 2^MOE_TW 個 token)
   parameter int KV_NP = 256, KV_NSEQ = 16, KV_NSLOT = 64, KV_BS = 16, KV_RW = 3,
@@ -47,16 +51,16 @@ module orca_npu_ss
   output logic        irq,
   output logic        busy,
   output logic        vec_err,          // 一拍: 剛完成的 VEC 命令遇到非法指令
-  // 外部記憶體
-  output logic         m_rd_req,
-  output logic [31:0]  m_rd_addr,
-  input  logic         m_rd_gnt,
-  input  logic         m_rd_rvalid,
-  input  logic [511:0] m_rd_rdata,
-  output logic         m_wr_req,
-  output logic [31:0]  m_wr_addr,
-  output logic [511:0] m_wr_data,
-  input  logic         m_wr_gnt,
+  // 外部記憶體 (NXP 組; 每組的讀回應依該組的請求順序)
+  output logic [NXP-1:0]        m_rd_req,
+  output logic [NXP-1:0][31:0]  m_rd_addr,
+  input  logic [NXP-1:0]        m_rd_gnt,
+  input  logic [NXP-1:0]        m_rd_rvalid,
+  input  logic [NXP-1:0][511:0] m_rd_rdata,
+  output logic [NXP-1:0]        m_wr_req,
+  output logic [NXP-1:0][31:0]  m_wr_addr,
+  output logic [NXP-1:0][511:0] m_wr_data,
+  input  logic [NXP-1:0]        m_wr_gnt,
   // 效能計數
   input  logic         perf_wr,
   input  logic [47:0]  perf_wdata_busy, perf_wdata_steps,
@@ -65,6 +69,9 @@ module orca_npu_ss
   localparam int QW = $clog2(QD);
   if ((1 << QW) != QD || QD < 2) begin : g_bad
     $error("orca_npu_ss: QD 須為 2 的冪且 >= 2");
+  end
+  if (NXP != 1 && NXP != NDC) begin : g_bad_nxp
+    $error("orca_npu_ss: NXP 須為 1 或 NDC");
   end
 
   // ---------------- 命令佇列 ----------------
@@ -116,11 +123,17 @@ module orca_npu_ss
   // ---------------- npu_core ----------------
   logic         c_cpl_valid, c_cpl_ready, c_busy;
   logic [7:0]   c_cpl_id;
+  // host 埠 0 (DMA 埠 0 + 向量引擎 + LLM 引擎 經仲裁); hh_* = npu_core 的 NXP 個 host 埠 (埠 j >= 1 = DMA 埠 j)
   logic         h_rd_req, h_rd_gnt, h_wr_req, h_wr_gnt;
   logic [25:0]  h_rd_line, h_wr_line;
   logic [511:0] h_rd_data, h_wr_data;
+  logic [NXP-1:0]        hh_rd_req, hh_rd_gnt, hh_wr_req, hh_wr_gnt;
+  logic [NXP-1:0][25:0]  hh_rd_line, hh_wr_line;
+  logic [NXP-1:0][511:0] hh_rd_data, hh_wr_data;
+  assign hh_rd_req[0] = h_rd_req;  assign hh_rd_line[0] = h_rd_line;  assign h_rd_gnt = hh_rd_gnt[0];  assign h_rd_data = hh_rd_data[0];
+  assign hh_wr_req[0] = h_wr_req;  assign hh_wr_line[0] = h_wr_line;  assign hh_wr_data[0] = h_wr_data;  assign h_wr_gnt = hh_wr_gnt[0];
 
-  npu_core #(.N(N), .NCU(NCU), .NB(NB), .DEPTH(DEPTH), .QD(CQD)) u_core (
+  npu_core #(.N(N), .NCU(NCU), .NB(NB), .DEPTH(DEPTH), .QD(CQD), .NH(NXP)) u_core (
     .clk(clk), .rst_n(rst_n), .test_en(test_en),
     .cmd_valid(g_core), .cmd_ready(c_cmd_ready), .cmd_id(head.id),
     .cmd_a_line(head.a), .cmd_b_line(head.b), .cmd_c_line(head.c), .cmd_k(head.k),
@@ -128,28 +141,40 @@ module orca_npu_ss
     .cmd_mx(head.ext[1]), .cmd_s_line(head.ext[27:2]),                       // GEMM: ext[1] = MX 區塊比例, ext[27:2] = 比例 line
     .cmd_fp(head.ext[28]), .cmd_bf(head.ext[29]),                            // GEMM: ext[28] = 浮點 (FP8), ext[29] = BF16 (v6.3.16)
     .cpl_valid(c_cpl_valid), .cpl_ready(c_cpl_ready), .cpl_id(c_cpl_id),
-    .h_rd_req(h_rd_req), .h_rd_line(h_rd_line), .h_rd_gnt(h_rd_gnt), .h_rd_data(h_rd_data),
-    .h_wr_req(h_wr_req), .h_wr_line(h_wr_line), .h_wr_data(h_wr_data), .h_wr_gnt(h_wr_gnt),
+    .h_rd_req(hh_rd_req), .h_rd_line(hh_rd_line), .h_rd_gnt(hh_rd_gnt), .h_rd_data(hh_rd_data),
+    .h_wr_req(hh_wr_req), .h_wr_line(hh_wr_line), .h_wr_data(hh_wr_data), .h_wr_gnt(hh_wr_gnt),
     .busy(c_busy),
     .perf_wr(perf_wr), .perf_wdata_busy(perf_wdata_busy), .perf_wdata_steps(perf_wdata_steps),
     .perf_busy(perf_busy), .perf_steps(perf_steps));
 
   // ---------------- DMA (多通道) ----------------
+  // DMA 的 NXP 個 L2 埠: 埠 0 (d_*) 進 host 仲裁, 埠 j >= 1 直接接 npu_core 的 host 埠 j
   logic         d_rd_req, d_rd_gnt, d_wr_req, d_wr_gnt;
   logic [25:0]  d_rd_line, d_wr_line;
   logic [511:0] d_wr_data, a_rd_data;         // a_rd_data: 經仲裁器的 host 讀資料
+  logic [NXP-1:0]        dd_rd_req, dd_rd_gnt, dd_wr_req, dd_wr_gnt;
+  logic [NXP-1:0][25:0]  dd_rd_line, dd_wr_line;
+  logic [NXP-1:0][511:0] dd_rd_data, dd_wr_data;
+  assign d_rd_req = dd_rd_req[0];  assign d_rd_line = dd_rd_line[0];  assign dd_rd_gnt[0] = d_rd_gnt;  assign dd_rd_data[0] = a_rd_data;
+  assign d_wr_req = dd_wr_req[0];  assign d_wr_line = dd_wr_line[0];  assign d_wr_data = dd_wr_data[0];  assign dd_wr_gnt[0] = d_wr_gnt;
+  for (genvar j = 1; j < NXP; j++) begin : g_hp
+    assign hh_rd_req[j] = dd_rd_req[j];  assign hh_rd_line[j] = dd_rd_line[j];  assign dd_rd_gnt[j] = hh_rd_gnt[j];
+    assign dd_rd_data[j] = hh_rd_data[j];
+    assign hh_wr_req[j] = dd_wr_req[j];  assign hh_wr_line[j] = dd_wr_line[j];  assign hh_wr_data[j] = dd_wr_data[j];
+    assign dd_wr_gnt[j] = hh_wr_gnt[j];
+  end
   logic         d_busy, d_cpl_valid, d_cpl_ready;
   logic [7:0]   d_cpl_id;
   // DMA 命令欄位: b[15:0] = 2D 每列 line 數 (間接: 每項 line 數), b[17:16] = 載入時解碼格式, b[18] = 間接 (v6.3.13, npu_dma),
   // c = 2D 列距 (間接: 位址表的 L2 line)。每個通道各有 ICG (在 npu_dma_mc 內)。
-  npu_dma_mc #(.NDC(NDC), .OUT(OUT)) u_dma (
+  npu_dma_mc #(.NDC(NDC), .OUT(OUT), .NP(NXP)) u_dma (
     .clk(clk), .rst_n(rst_n), .test_en(test_en),
     .cmd_valid(g_dma), .cmd_ready(d_cmd_ready), .cmd_id(head.id), .cmd_st(head.op == NPU_OP_DMA_ST), .cmd_fmt(head.b[17:16]),
     .cmd_ext(head.ext), .cmd_l2(head.a), .cmd_n(head.k), .cmd_cols(head.b[15:0]), .cmd_stride(head.c),
     .cmd_ind(head.b[18]), .cmd_list(head.c),
     .cpl_valid(d_cpl_valid), .cpl_ready(d_cpl_ready), .cpl_id(d_cpl_id), .busy(d_busy),
-    .h_rd_req(d_rd_req), .h_rd_line(d_rd_line), .h_rd_gnt(d_rd_gnt), .h_rd_data(a_rd_data),
-    .h_wr_req(d_wr_req), .h_wr_line(d_wr_line), .h_wr_data(d_wr_data), .h_wr_gnt(d_wr_gnt),
+    .h_rd_req(dd_rd_req), .h_rd_line(dd_rd_line), .h_rd_gnt(dd_rd_gnt), .h_rd_data(dd_rd_data),
+    .h_wr_req(dd_wr_req), .h_wr_line(dd_wr_line), .h_wr_data(dd_wr_data), .h_wr_gnt(dd_wr_gnt),
     .m_rd_req(m_rd_req), .m_rd_addr(m_rd_addr), .m_rd_gnt(m_rd_gnt),
     .m_rd_rvalid(m_rd_rvalid), .m_rd_rdata(m_rd_rdata),
     .m_wr_req(m_wr_req), .m_wr_addr(m_wr_addr), .m_wr_data(m_wr_data), .m_wr_gnt(m_wr_gnt));

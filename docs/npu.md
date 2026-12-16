@@ -138,6 +138,15 @@ npu_core 加上命令前端與 DMA, 成為可以直接下命令的子系統 (由
   形式: `npu_rr_lock` (NM = 3: one-hot、只選請求者、鎖定、確切 round-robin、每個主端最多等 NM − 1 次) 與 `npu_dma_mc`
   (通道為替身; 命令分派、四個埠的位址 / 資料屬於得主、任選一個外部讀取追蹤其回應送回發出者、完成 id) 皆 k-induction 證明;
   `orca_npu_ss` 的形式以 npu_dma_mc 替身 (最多 NDC 個未回報命令) 重新證明。subsystem SVA 另外掛在每個通道與 npu_dma_mc 上。
+- **外部埠加寬** (v6.3.17, orca_npu_ss / orca_npu_ss_apb 的參數 `NXP`): `NXP = 1` (預設, 所有產品組態) 時同上, 所有 DMA 通道共用
+  一組外部埠 (64 B/拍, 1 GHz 下 64 GB/s)。`NXP = NDC` 時每個 DMA 通道各有**一組外部記憶體埠**與**一條自己的 L2 路徑**
+  (`npu_core` 的參數 `NH` 個 host 埠, 各為 L2 xbar 的一個主端), 沒有埠仲裁與 tag FIFO; 總頻寬 NDC × 64 B/拍
+  (例: NDC = NXP = 4 時 1 GHz 256 GB/s、1.25 GHz 320 GB/s, 為多 die 計算 die 的 LPDDR5X 頻寬而設)。
+  埠 0 仍與向量引擎 / LLM 引擎經仲裁共用 host 埠 0; 埠 j >= 1 只屬於 DMA 通道 j。外部埠 m_* 變成 `[NXP-1:0]` 陣列,
+  每組的讀回應依該組的請求順序 (各組互相獨立); NXP = 1 時位元寬度與 v6.3.16 相同。L2 寫入改由多個主端同時進行,
+  順序規則不變 (同時執行的 DMA 區域須不重疊)。
+  驗證: 新組態 `x1mp` (X1 + NDC = NXP = 4) 跑 subsystem CRV / coverage / mutation; `+perf_mc=L` 量測所有通道同時 LD / ST 的
+  總吞吐量, NXP = NDC 時要求 > 1 line/拍 (否則判定埠沒有真的並行)。
 - **低功耗**: 每個 DMA 通道閒置時停止時脈 (ICG); 向量引擎閒置時停止取指 / 控制的時脈, 每個向量暫存器各有 ICG; npu_core 內每個 CU、每列另有 ICG。
 
 ### NPU Subsystem 驗證

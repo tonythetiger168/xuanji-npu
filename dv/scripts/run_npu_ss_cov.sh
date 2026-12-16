@@ -5,7 +5,7 @@
 #   npu_core 子樹在 dv/scripts/run_npu_cov.sh 收斂 (此處仍帶著其 SVA 一起執行)。
 #   line / branch / expr / toggle / covergroup / SVA cover 套用 dv/npu/waivers*.txt 後要求 100%。
 # 需求: Verilator >= 5.052
-# 用法: dv/scripts/run_npu_ss_cov.sh <nano|x1|pro|all> [seeds=6] [batches=30]
+# 用法: dv/scripts/run_npu_ss_cov.sh <nano|x1|pro|x1mp|all> [seeds=6] [batches=30]   (x1mp: 外部埠加寬, NDC = NXP = 4)
 # 選項 (環境變數; 同 run_npu_cov.sh): RESUME=1 (原始碼相同不重建、已 PASS 的執行不重跑)、ONLY=<regex> (只執行
 #   名稱符合者: s1 / rand2 / perf13 ...)、NOREPORT=1 (不合併 coverage)、REPORT_ONLY=1 (只合併已有的 cov_*.dat)
 set -euo pipefail
@@ -13,11 +13,11 @@ cd "$(dirname "$0")/../.."
 . dv/scripts/npu_cfg.sh
 CFG=${1:-x1}; NS=${2:-6}; NBT=${3:-30}
 if [ "$CFG" = all ]; then
-  rc=0; for c in nano x1 pro; do bash "$0" $c "$NS" "$NBT" || rc=1; done; exit $rc
+  rc=0; for c in nano x1 pro x1mp; do bash "$0" $c "$NS" "$NBT" || rc=1; done; exit $rc
 fi
 npu_cfg "$CFG"
 B=build/npu_ss_cov_$CFG; [ "${RESUME:-0}${REPORT_ONLY:-0}" = 00 ] && rm -rf "$B"; mkdir -p "$B"
-echo "##### NPU subsystem config $CFG: N=$N NCU=$NCU NB=$NB DEPTH=$DEPTH DMA OUT=$TILE_OUT"
+echo "##### NPU subsystem config $CFG: N=$N NCU=$NCU NB=$NB DEPTH=$DEPTH DMA OUT=$TILE_OUT NDC=$NDC NXP=$NXP"
 SRC="-Irtl/common -Idv/npu -Irtl/fp rtl/common/npu_pkg.sv rtl/common/clock_gate.sv rtl/npu/npu_pe_mac.sv rtl/npu/npu_mma.sv dv/npu/npu_mma_sva.sv
   rtl/fp/fp_add.sv rtl/fp/fp_mul.sv rtl/fp/fp_narrow.sv rtl/fp/fp_widen.sv rtl/fp/sfu.sv rtl/fp/fp_max.sv rtl/fp/fp_small_dec.sv
   rtl/fp/fp_mx_scale.sv rtl/fp/fp_from_int.sv rtl/npu/npu_vec.sv dv/vec/npu_vec_sva.sv rtl/npu/npu_vec_eng.sv dv/vec/npu_vec_eng_sva.sv
@@ -28,13 +28,13 @@ SRC="-Irtl/common -Idv/npu -Irtl/fp rtl/common/npu_pkg.sv rtl/common/clock_gate.
   dv/npu/npu_ss_sva.sv dv/npu/npu_ss_e2e_sva.sv dv/npu/npu_ss_tb.sv"
 if [ "${REPORT_ONLY:-0}" != 1 ]; then
 # 建置印記: 參數 + 原始碼內容的雜湊; RESUME 時相同就不重建
-stamp=$( { echo "$N $NCU $NB $DEPTH $TILE_OUT"; cat $(printf '%s\n' $SRC | grep -v '^-'); } | sha1sum | cut -c1-40)
+stamp=$( { echo "$N $NCU $NB $DEPTH $TILE_OUT $NDC $NXP"; cat $(printf '%s\n' $SRC | grep -v '^-'); } | sha1sum | cut -c1-40)
 if [ "${RESUME:-0}" = 1 ] && [ -x "$B/tb/Vnpu_ss_tb" ] && [ "$(cat "$B/tb.stamp" 2>/dev/null)" = "$stamp" ]; then
   echo "(reuse build)"
 else
   rm -f "$B/tb.stamp"
 verilator --binary --timing -j "${JOBS:-4}" --output-groups 64 --assert --coverage --coverage-max-width 32768 \
-  -Wno-fatal -Wno-lint -Wno-style --Mdir "$B/tb" -GN=$N -GNCU=$NCU -GNB=$NB -GDEPTH=$DEPTH -GOUT=$TILE_OUT $SRC \
+  -Wno-fatal -Wno-lint -Wno-style --Mdir "$B/tb" -GN=$N -GNCU=$NCU -GNB=$NB -GDEPTH=$DEPTH -GOUT=$TILE_OUT -GNDC=$NDC -GNXP=$NXP $SRC \
   --top-module npu_ss_tb > "$B/build.log" 2>&1 || { tail -20 "$B/build.log"; echo "BUILD FAIL"; exit 1; }
   echo "$stamp" > "$B/tb.stamp"
 fi
@@ -66,6 +66,9 @@ for r in 1 2; do   # 上電時未 reset 的儲存為隨機值 (Verilator 隨機�
 done
 for lat in 0 $((TILE_OUT - 3)) $((TILE_OUT * 2)) 100; do   # DMA 吞吐量 (只報告): min(1, OUT / (L + 3)) line/拍
   run perf$lat PERFDMA +seed=1 +perf_dma=$lat
+done
+for lat in 0 100; do   # 所有 DMA 通道同時搬移的總吞吐量 (NXP = NDC 時須 > 1 line/拍)
+  run perfmc$lat PERFMC +seed=1 +perf_mc=$lat
 done
 fi
 if [ "${NOREPORT:-0}" = 1 ]; then [ "$fail" -eq 0 ] && echo "##### $CFG runs PASS (report skipped)" && exit 0; echo "##### $CFG FAIL"; exit 1; fi

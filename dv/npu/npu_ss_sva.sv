@@ -254,13 +254,14 @@ bind orca_npu_ss npu_ss_sva #(.QD(QD), .NCU(NCU), .NDC(NDC)) u_sva (
   .head_wt(head.wt), .head_op(head.op), .head_k(head.k),
   .d_cpl_valid, .nop_cv, .vec_cv, .c_cpl_valid, .c_cpl_ready, .c_busy, .d_busy, .v_busy, .v_done, .load, .d_ch_busy(u_dma.c_busy),
   .llm_cv, .l_busy, .l_done, .l_rd_req, .l_wr_req,
-  .src_v, .sel, .d_rd_req, .d_wr_req, .v_rd_req, .v_wr_req, .h_rd_req, .h_rd_gnt, .h_wr_req, .m_rd_req, .m_wr_req,
-  .m_rd_rvalid, .vec_err);
+  .src_v, .sel, .d_rd_req, .d_wr_req, .v_rd_req, .v_wr_req, .h_rd_req, .h_rd_gnt, .h_wr_req,
+  .m_rd_req(|m_rd_req), .m_wr_req(|m_wr_req), .m_rd_rvalid(|m_rd_rvalid), .vec_err);   // 外部埠: 任一組 (NXP > 1)
 
 // v6.3.13 多通道 DMA: 每個通道的時脈閘控安全 + 通道使用的 coverage
-module npu_dma_mc_sva #(parameter int NDC = 2) (
+module npu_dma_mc_sva #(parameter int NDC = 2, parameter int NP = 1) (
   input logic clk, rst_n, test_en, cmd_valid, cmd_ready, cpl_valid, cpl_ready,
-  input logic [NDC-1:0] c_busy, c_take, c_mrd_rv, cv, c_sel, c_mrd_req, c_hrd_req, c_hwr_req, c_mwr_req
+  input logic [NDC-1:0] c_busy, c_take, c_mrd_rv, cv, c_sel, c_mrd_req, c_hrd_req, c_hwr_req, c_mwr_req,
+  input logic [NDC-1:0] c_mrd_gnt, c_hwr_gnt, c_mwr_gnt
 );
   default clocking cb @(posedge clk); endclocking
   default disable iff (!rst_n);
@@ -277,7 +278,18 @@ module npu_dma_mc_sva #(parameter int NDC = 2) (
   c_hwr_both:   cover property (c_hwr_req == '1);
   c_mwr_both:   cover property (c_mwr_req == '1);
   c_rv_mix:     cover property (c_mrd_rv[0] ##1 c_mrd_rv[NDC-1] ##1 c_mrd_rv[0]);   // 回應交錯送到不同通道
+  if (NP > 1) begin : g_mp
+    // 每個通道一組埠 (v6.3.17): 所有通道同一拍拿到外部讀 / 外部寫 / L2 寫 grant、同一拍收到外部讀回應
+    c_mrd_par:  cover property (c_mrd_gnt == '1);
+    c_mwr_par:  cover property (c_mwr_gnt == '1);
+    c_hwr_par:  cover property (c_hwr_gnt == '1);
+    c_rv_par:   cover property (c_mrd_rv == '1);
+  end else begin : g_sp
+    // 共用埠: 同一拍最多一個通道拿到 grant / 收到回應
+    a_one_mrd:  assert property ($onehot0(c_mrd_gnt) && $onehot0(c_mrd_rv) && $onehot0(c_mwr_gnt) && $onehot0(c_hwr_gnt));
+  end
 endmodule
-bind npu_dma_mc npu_dma_mc_sva #(.NDC(NDC)) u_mc_sva (
+bind npu_dma_mc npu_dma_mc_sva #(.NDC(NDC), .NP(NP)) u_mc_sva (
   .clk, .rst_n, .test_en, .cmd_valid, .cmd_ready, .cpl_valid, .cpl_ready,
-  .c_busy, .c_take, .c_mrd_rv, .cv, .c_sel, .c_mrd_req, .c_hrd_req, .c_hwr_req, .c_mwr_req);
+  .c_busy, .c_take, .c_mrd_rv, .cv, .c_sel, .c_mrd_req, .c_hrd_req, .c_hwr_req, .c_mwr_req,
+  .c_mrd_gnt, .c_hwr_gnt, .c_mwr_gnt);
