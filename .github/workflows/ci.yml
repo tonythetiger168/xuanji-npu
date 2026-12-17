@@ -84,7 +84,9 @@ jobs:
   # 組態 × 6 片 (SHARD=i/6: 第 k 個 mutant 屬於第 k mod 6 片), 每片都必須全部抓到
   npu-ss-mut:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    # FP8 Pro slow-runner evidence: a 14-mutant shard projects ~177 min.
+    # Keep all six shards / seeds; cap only Pro at 195 (Nano/X1 stay 150).
+    timeout-minutes: ${{ matrix.cfg == 'pro' && 195 || 150 }}
     strategy:
       fail-fast: false
       matrix:
