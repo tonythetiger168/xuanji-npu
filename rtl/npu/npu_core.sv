@@ -16,7 +16,8 @@
 //         命令的 id 當作 tag 隨命令進入 CU, 完成時由 CU 帶回 (一個 CU 最多持有 3 個, 依序完成)。
 //   完成: cpl_valid / cpl_ready + cpl_id (輸出暫存, 等待 ready 期間保持); 每個 CU 一個待回報槽,
 //         CU 的 done 保持到槽空 (done_ready); 多個槽同時待回報時 round-robin 進入輸出暫存。
-//   L2:   host 為 xbar 的最後一個主端 (載入 A / B、讀回 C); host 不得在命令執行期間存取其 A / B / C 區域。
+//   L2:   NH 個 host 埠 (v6.3.17; 預設 1), 各為 xbar 的一個主端 (載入 A / B、讀回 C); host 不得在命令執行期間存取其
+//         A / B / C 區域。多個 host 埠讓 NPU 子系統的每個 DMA 通道各有一條 L2 路徑 (外部埠加寬, 見 orca_npu_ss 的 NXP)。
 //   效能計數: perf_busy (任一 CU 忙碌的拍數)、perf_steps (所有 CU 餵入的 k 步總和; MAC 數 = steps × N²);
 //            perf_wr 時兩者載入 perf_wdata_* (該拍不計數)。
 // 低功耗: 每個 CU 一個 ICG — 閒置 (且沒有分派 / 完成脈衝) 時整個 CU 停止時脈; CU 內 npu_mma 另有列級閘控。
@@ -29,7 +30,8 @@ module npu_core
   parameter int DEPTH = 1024,          // 每個 bank 的 line 數
   parameter int QD    = 4,             // 命令佇列深度 (2 的冪)
   parameter int LS_IDLE = 64,          // L2 bank 閒置幾拍後進入 SRAM light sleep (0 = 不睡; 見 npu_l2_xbar; 32 時 Pro 的利用率掉到 92.9%)
-  parameter int LS_WAKE = 2            // light sleep 喚醒拍數
+  parameter int LS_WAKE = 2,           // light sleep 喚醒拍數
+  parameter int NH    = 1              // host L2 埠數 (v6.3.17)
 )(
   input  logic clk, rst_n,
   input  logic test_en,
@@ -48,15 +50,15 @@ module npu_core
   output logic        cpl_valid,
   input  logic        cpl_ready,
   output logic [7:0]  cpl_id,
-  // host L2 埠
-  input  logic         h_rd_req,
-  input  logic [25:0]  h_rd_line,
-  output logic         h_rd_gnt,
-  output logic [511:0] h_rd_data,
-  input  logic         h_wr_req,
-  input  logic [25:0]  h_wr_line,
-  input  logic [511:0] h_wr_data,
-  output logic         h_wr_gnt,
+  // host L2 埠 (NH 個, 各自獨立的 xbar 主端)
+  input  logic [NH-1:0]        h_rd_req,
+  input  logic [NH-1:0][25:0]  h_rd_line,
+  output logic [NH-1:0]        h_rd_gnt,
+  output logic [NH-1:0][511:0] h_rd_data,
+  input  logic [NH-1:0]        h_wr_req,
+  input  logic [NH-1:0][25:0]  h_wr_line,
+  input  logic [NH-1:0][511:0] h_wr_data,
+  output logic [NH-1:0]        h_wr_gnt,
   // 狀態 / 效能
   output logic         busy,
   input  logic         perf_wr,          // 寫入效能計數器 (save / restore 或清除)
@@ -65,10 +67,13 @@ module npu_core
   output logic [47:0]  perf_steps
 );
   localparam int RP = (N == 32) ? 2 : 1;      // 每個 CU 的 L2 讀取埠數 (與 npu_gemm_cu 相同公式)
-  // xbar 主端: 讀 [0, NCU) = 各 CU 的埠 0, NCU = host, [NCU+1, NCU+1+NCU) = 各 CU 的埠 1 (RP = 2);
-  //           寫 [0, NCU) = 各 CU, NCU = host
-  localparam int NM = NCU * RP + 1;
-  localparam int NW = NCU + 1;
+  // xbar 主端: 讀 [0, NCU) = 各 CU 的埠 0, [NCU, NCU+NH) = host 埠, [NCU+NH, NCU+NH+NCU) = 各 CU 的埠 1 (RP = 2);
+  //           寫 [0, NCU) = 各 CU, [NCU, NCU+NH) = host 埠
+  localparam int NM = NCU * RP + NH;
+  localparam int NW = NCU + NH;
+  if (NH < 1) begin : g_bad_nh
+    $error("npu_core: NH >= 1");
+  end
   localparam int QW = $clog2(QD);
 
   typedef struct packed {
@@ -137,7 +142,7 @@ module npu_core
     logic [RP-1:0][25:0]  c_rl;
     logic [RP-1:0][511:0] c_rd;
     for (genvar p = 0; p < RP; p++) begin : g_p
-      localparam int M = (p == 0) ? i : NCU + 1 + i;   // 此讀取埠對應的 xbar 主端
+      localparam int M = (p == 0) ? i : NCU + NH + i;  // 此讀取埠對應的 xbar 主端
       assign rd_req[M] = c_rq[p]; assign rd_line[M] = c_rl[p];
       assign c_rg[p] = rd_gnt[M]; assign c_rd[p] = rd_data[M];
     end
@@ -152,11 +157,11 @@ module npu_core
       .wr_req(wr_req[i]), .wr_line(wr_line[i]), .wr_data(wr_data[i]), .wr_gnt(wr_gnt[i]));
   end
 
-  // host = 主端 NCU
-  assign rd_req[NCU] = h_rd_req;  assign rd_line[NCU] = h_rd_line;
-  assign h_rd_gnt = rd_gnt[NCU];  assign h_rd_data = rd_data[NCU];
-  assign wr_req[NCU] = h_wr_req;  assign wr_line[NCU] = h_wr_line;  assign wr_data[NCU] = h_wr_data;
-  assign h_wr_gnt = wr_gnt[NCU];
+  // host 埠 j = 主端 NCU + j
+  assign rd_req[NCU +: NH] = h_rd_req;  assign rd_line[NCU +: NH] = h_rd_line;
+  assign h_rd_gnt = rd_gnt[NCU +: NH];  assign h_rd_data = rd_data[NCU +: NH];
+  assign wr_req[NCU +: NH] = h_wr_req;  assign wr_line[NCU +: NH] = h_wr_line;  assign wr_data[NCU +: NH] = h_wr_data;
+  assign h_wr_gnt = wr_gnt[NCU +: NH];
 
   logic [NB-1:0] l2_ls;                          // 各 bank 的 SRAM light sleep (觀察用; TB 量測睡眠比例)
   npu_l2_xbar #(.NM(NM), .NW(NW), .NB(NB), .DEPTH(DEPTH), .LS_IDLE(LS_IDLE), .LS_WAKE(LS_WAKE)) u_l2 (

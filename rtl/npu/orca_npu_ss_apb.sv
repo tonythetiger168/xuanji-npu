@@ -14,7 +14,9 @@ module orca_npu_ss_apb
   parameter int DEPTH = 1024,
   parameter int QD    = 8,
   parameter int OUT   = 32,
-  parameter int CQ    = 4
+  parameter int CQ    = 4,
+  parameter int NDC   = 2,              // DMA 通道數 (見 orca_npu_ss)
+  parameter int NXP   = 1               // 外部記憶體埠數: 1 或 NDC (v6.3.17, 見 orca_npu_ss)
 )(
   input  logic        clk, rst_n,
   input  logic        test_en,
@@ -29,15 +31,15 @@ module orca_npu_ss_apb
   output logic        pslverr,
   output logic        irq,
   output logic        busy,              // 子系統忙碌或 APB 命令 FIFO 非空 (= STATUS.BUSY; PMU 用)
-  output logic         m_rd_req,
-  output logic [31:0]  m_rd_addr,
-  input  logic         m_rd_gnt,
-  input  logic         m_rd_rvalid,
-  input  logic [511:0] m_rd_rdata,
-  output logic         m_wr_req,
-  output logic [31:0]  m_wr_addr,
-  output logic [511:0] m_wr_data,
-  input  logic         m_wr_gnt
+  output logic [NXP-1:0]        m_rd_req,
+  output logic [NXP-1:0][31:0]  m_rd_addr,
+  input  logic [NXP-1:0]        m_rd_gnt,
+  input  logic [NXP-1:0]        m_rd_rvalid,
+  input  logic [NXP-1:0][511:0] m_rd_rdata,
+  output logic [NXP-1:0]        m_wr_req,
+  output logic [NXP-1:0][31:0]  m_wr_addr,
+  output logic [NXP-1:0][511:0] m_wr_data,
+  input  logic [NXP-1:0]        m_wr_gnt
 );
   logic          cmd_valid, cmd_ready, cpl_valid, cpl_ready, ss_busy, perf_wr, vec_err;
   npu_tile_cmd_t cmd;
@@ -48,7 +50,7 @@ module orca_npu_ss_apb
     .cmd_valid, .cmd_ready, .cmd, .cpl_valid, .cpl_ready, .cpl_id, .ss_busy, .vec_err,
     .perf_wr, .perf_busy, .perf_steps);
   assign busy = ss_busy || cmd_valid;
-  orca_npu_ss #(.TILE_ID(TILE_ID), .N(N), .NCU(NCU), .NB(NB), .DEPTH(DEPTH), .QD(QD), .OUT(OUT)) u_ss (
+  orca_npu_ss #(.TILE_ID(TILE_ID), .N(N), .NCU(NCU), .NB(NB), .DEPTH(DEPTH), .QD(QD), .OUT(OUT), .NDC(NDC), .NXP(NXP)) u_ss (
     .clk, .rst_n, .test_en, .cmd_valid, .cmd_ready, .cmd, .cpl_valid, .cpl_ready, .cpl_id,
     .irq(), .busy(ss_busy), .vec_err,
     .m_rd_req, .m_rd_addr, .m_rd_gnt, .m_rd_rvalid, .m_rd_rdata, .m_wr_req, .m_wr_addr, .m_wr_data, .m_wr_gnt,

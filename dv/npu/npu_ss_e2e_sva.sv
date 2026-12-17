@@ -12,14 +12,14 @@
 `include "npu_pkg.sv"
 module npu_ss_e2e_sva
   import npu_pkg::*;
-#(parameter int QD = 8, parameter int NCU = 4, parameter int NDC = 2, parameter int WD = 4096)(
+#(parameter int QD = 8, parameter int NCU = 4, parameter int NDC = 2, parameter int WD = 4096, parameter int NXP = 1)(
   input logic          clk, rst_n,
   input logic          cmd_valid, cmd_ready,
   input npu_tile_cmd_t cmd,
   input logic          cpl_valid, cpl_ready,
   input logic [7:0]    cpl_id,
   input logic          busy,
-  input logic          m_rd_req, m_rd_gnt, m_rd_rvalid, m_wr_req, m_wr_gnt,
+  input logic [NXP-1:0] m_rd_req, m_rd_gnt, m_rd_rvalid, m_wr_req, m_wr_gnt,   // NXP 組外部埠 (v6.3.17)
   input logic          h_rd_req, h_rd_gnt, h_wr_req, h_wr_gnt,
   input logic [47:0]   perf_steps,
   input logic          dma_rd_wait                   // DMA 有已發出、資料尚未寫入 L2 的讀
@@ -70,9 +70,9 @@ module npu_ss_e2e_sva
   cg_acc u_cg_acc = new;
 
   // 進展 / 等待環境
-  wire progress = acc || cpl || (m_rd_req && m_rd_gnt) || (m_wr_req && m_wr_gnt) || m_rd_rvalid ||
+  wire progress = acc || cpl || ((m_rd_req & m_rd_gnt) != '0) || ((m_wr_req & m_wr_gnt) != '0) || (m_rd_rvalid != '0) ||
                   (h_rd_req && h_rd_gnt) || (h_wr_req && h_wr_gnt) || (perf_steps != ps_q);
-  wire env_wait = (cpl_valid && !cpl_ready) || (m_rd_req && !m_rd_gnt) || (m_wr_req && !m_wr_gnt) || dma_rd_wait;
+  wire env_wait = (cpl_valid && !cpl_ready) || ((m_rd_req & ~m_rd_gnt) != '0) || ((m_wr_req & ~m_wr_gnt) != '0) || dma_rd_wait;
 
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -126,8 +126,10 @@ module npu_ss_e2e_sva
   c_acc_and_cpl:  cover property (acc && cpl);
 endmodule
 
-bind orca_npu_ss npu_ss_e2e_sva #(.QD(QD), .NCU(NCU), .NDC(NDC)) u_e2e (
+bind orca_npu_ss npu_ss_e2e_sva #(.QD(QD), .NCU(NCU), .NDC(NDC), .NXP(NXP)) u_e2e (
   .clk, .rst_n, .cmd_valid, .cmd_ready, .cmd, .cpl_valid, .cpl_ready, .cpl_id, .busy,
   .m_rd_req, .m_rd_gnt, .m_rd_rvalid, .m_wr_req, .m_wr_gnt,
   .h_rd_req, .h_rd_gnt, .h_wr_req, .h_wr_gnt, .perf_steps, .dma_rd_wait(u_dma.g_ch[0].u_dma.iss != u_dma.g_ch[0].u_dma.wr ||
-                                                   u_dma.g_ch[NDC-1].u_dma.iss != u_dma.g_ch[NDC-1].u_dma.wr));   // NDC <= 2
+                                                   u_dma.g_ch[(NDC > 1) ? 1 : 0].u_dma.iss != u_dma.g_ch[(NDC > 1) ? 1 : 0].u_dma.wr ||
+                                                   u_dma.g_ch[(NDC > 2) ? 2 : 0].u_dma.iss != u_dma.g_ch[(NDC > 2) ? 2 : 0].u_dma.wr ||
+                                                   u_dma.g_ch[(NDC > 3) ? 3 : 0].u_dma.iss != u_dma.g_ch[(NDC > 3) ? 3 : 0].u_dma.wr));   // NDC <= 4

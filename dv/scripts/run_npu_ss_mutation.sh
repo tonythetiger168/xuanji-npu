@@ -1,7 +1,7 @@
 #!/bin/bash
 # NPU Subsystem 檢查器的 mutation 測試 (每個產品組態): 每個 mutant 在 orca_npu_ss / npu_dma 植入一個錯誤,
 # npu_ss_tb (參考模型比對 + SVA) 必須抓到 (killed)。npu_core 子樹的 mutant 見 run_npu_mutation.sh。
-# 用法: dv/scripts/run_npu_ss_mutation.sh <nano|x1|pro|all> [batches=20]   (ONLY=<regex>: 只跑名稱相符的 mutant)
+# 用法: dv/scripts/run_npu_ss_mutation.sh <nano|x1|pro|x1mp|all> [batches=20]   (ONLY=<regex>: 只跑名稱相符的 mutant)
 #   SHARD=i/n: 只跑第 i 片 (0 <= i < n; 依出現順序第 k 個 mutant 屬於第 (k mod n) 片)。CI 以組態 × 分片的 matrix 執行,
 #   每片的 mutant 都必須被抓到 (分片聯集 = 全部 mutant)。
 set -uo pipefail
@@ -9,7 +9,7 @@ cd "$(dirname "$0")/../.."
 . dv/scripts/npu_cfg.sh
 CFG=${1:-x1}; NBT=${2:-20}
 if [ "$CFG" = all ]; then
-  rc=0; for c in nano x1 pro; do bash "$0" $c "$NBT" || rc=1; done; exit $rc
+  rc=0; for c in nano x1 pro x1mp; do bash "$0" $c "$NBT" || rc=1; done; exit $rc
 fi
 npu_cfg "$CFG" || exit 1
 SH_I=0; SH_N=1
@@ -19,7 +19,7 @@ if [ -n "${SHARD:-}" ]; then
 fi
 M=build/npu_ss_mut_$CFG${SHARD:+_${SH_I}of${SH_N}}; rm -rf "$M"; mkdir -p "$M"
 echo "##### NPU subsystem mutation $CFG: N=$N NCU=$NCU NB=$NB${SHARD:+ (shard $SH_I / $SH_N)}"
-TILE=rtl/npu/orca_npu_ss.sv DMA=rtl/npu/npu_dma.sv ARB=rtl/npu/npu_l2_arb2.sv MC=rtl/npu/npu_dma_mc.sv RR=rtl/npu/npu_rr_lock.sv
+TILE=rtl/npu/orca_npu_ss.sv DMA=rtl/npu/npu_dma.sv ARB=rtl/npu/npu_l2_arb2.sv MC=rtl/npu/npu_dma_mc.sv RR=rtl/npu/npu_rr_lock.sv CORE=rtl/npu/npu_core.sv
 FP="rtl/fp/fp_add.sv rtl/fp/fp_mul.sv rtl/fp/fp_narrow.sv rtl/fp/fp_widen.sv rtl/fp/sfu.sv rtl/fp/fp_max.sv rtl/fp/fp_small_dec.sv
     rtl/fp/fp_mx_scale.sv rtl/fp/fp_from_int.sv rtl/npu/npu_vec.sv dv/vec/npu_vec_sva.sv rtl/npu/npu_vec_eng.sv dv/vec/npu_vec_eng_sva.sv"
 surv=0; nk=0; nt=0; mi=0
@@ -34,14 +34,14 @@ s = open(f).read()
 if o not in s: sys.exit(1)
 open(out, 'w').write(s.replace(o, nw, 1))
 PY
-  local tile=$TILE dma=$DMA arb=$ARB mc=$MC rr=$RR
-  case $f in $TILE) tile=$M/$n.sv ;; $DMA) dma=$M/$n.sv ;; $ARB) arb=$M/$n.sv ;; $MC) mc=$M/$n.sv ;; $RR) rr=$M/$n.sv ;; esac
+  local tile=$TILE dma=$DMA arb=$ARB mc=$MC rr=$RR core=$CORE
+  case $f in $TILE) tile=$M/$n.sv ;; $DMA) dma=$M/$n.sv ;; $ARB) arb=$M/$n.sv ;; $MC) mc=$M/$n.sv ;; $RR) rr=$M/$n.sv ;; $CORE) core=$M/$n.sv ;; esac
   nt=$((nt + 1))
   verilator --binary --timing -j "${JOBS:-4}" --output-groups 64 --assert -Wno-fatal -Wno-lint -Wno-style \
-    -GN=$N -GNCU=$NCU -GNB=$NB -GDEPTH=$DEPTH -GOUT=$TILE_OUT --Mdir "$M/$n.obj" -Irtl/common -Idv/npu -Irtl/fp \
+    -GN=$N -GNCU=$NCU -GNB=$NB -GDEPTH=$DEPTH -GOUT=$TILE_OUT -GNDC=$NDC -GNXP=$NXP --Mdir "$M/$n.obj" -Irtl/common -Idv/npu -Irtl/fp \
     rtl/common/npu_pkg.sv rtl/common/clock_gate.sv rtl/npu/npu_pe_mac.sv rtl/npu/npu_mma.sv dv/npu/npu_mma_sva.sv $FP $arb dv/npu/npu_l2_arb2_sva.sv dv/npu/npu_rr_lock_sva.sv \
     rtl/npu/npu_gemm_cu.sv dv/npu/npu_gemm_cu_sva.sv rtl/npu/npu_l2_xbar.sv dv/npu/npu_l2_xbar_sva.sv \
-    rtl/npu/npu_core.sv dv/npu/npu_core_sva.sv $dma $rr $mc $tile rtl/npu/npu_kv_pager.sv rtl/npu/npu_moe_disp.sv rtl/npu/npu_llm_eng.sv dv/npu/npu_ss_sva.sv dv/npu/npu_ss_e2e_sva.sv dv/npu/npu_ss_tb.sv \
+    $core dv/npu/npu_core_sva.sv $dma $rr $mc $tile rtl/npu/npu_kv_pager.sv rtl/npu/npu_moe_disp.sv rtl/npu/npu_llm_eng.sv dv/npu/npu_ss_sva.sv dv/npu/npu_ss_e2e_sva.sv dv/npu/npu_ss_tb.sv \
     --top-module npu_ss_tb > "$M/$n.build" 2>&1 || { echo "$n: BUILD FAIL"; rm -rf "$M/$n.obj"; surv=1; return; }
   timeout 1800 "$M/$n.obj/Vnpu_ss_tb" +seed=7 +batches=$NBT +no_big > "$M/$n.log" 2>&1
   # 全 0 上電通過時, 再以隨機上電狀態 (未 reset 的儲存為隨機值) 執行
@@ -71,19 +71,29 @@ mut q_full       $TILE "assign cmd_ready = (q_cnt != (QW+1)'(QD));" "assign cmd_
 mut dma_gate     $MC ".en(c_busy[i] || c_take[i] || !rst_n)" ".en(c_busy[i] || !rst_n)"              # 閘控未涵蓋分派拍
 # ---- npu_dma_mc 多通道 (v6.3.13) ----
 mut mc_take_two  $MC "if (c_free[i]) c_take = NDC'(1) << i;" "if (c_free[i]) c_take = c_take | (NDC'(1) << i);"   # 一個命令交給多個通道
-mut mc_tag_ch    $MC "if (m_rd_rvalid) c_mrd_rv[t_head] = 1'b1;" "if (m_rd_rvalid) c_mrd_rv[0] = 1'b1;"                # 讀回應都送通道 0
-mut mc_tag_push  $MC "wire t_push = m_rd_req && m_rd_gnt;" "wire t_push = m_rd_req;"                                      # tag 在 grant 前就記錄
-mut mc_tag_in    $MC "for (int i = 0; i < NDC; i++) if (s_mrd[i]) t_in = CW'(i);" "for (int i = 0; i < NDC; i++) if (c_mrd_req[i]) t_in = CW'(i);"   # tag 記錄請求者而非得主
-mut mc_hrd_line  $MC "if (s_hrd[i]) h_rd_line = c_hrd_line[i];" "if (c_hrd_req[i]) h_rd_line = c_hrd_line[i];"          # L2 讀位址不屬於得主
-mut mc_hwr_data  $MC "if (s_hwr[i]) begin h_wr_line = c_hwr_line[i]; h_wr_data = c_hwr_data[i]; end" "if (s_hwr[i]) h_wr_line = c_hwr_line[i]; h_wr_data = c_hwr_data[0];"
-mut mc_mwr_data  $MC "if (s_mwr[i]) begin m_wr_addr = c_mwr_addr[i]; m_wr_data = c_mwr_data[i]; end" "if (s_mwr[i]) m_wr_addr = c_mwr_addr[i]; m_wr_data = c_mwr_data[0];"
-mut mc_mrd_addr  $MC "if (s_mrd[i]) m_rd_addr = c_mrd_addr[i];" "if (c_mrd_req[i]) m_rd_addr = c_mrd_addr[i];"
+[ "$NXP" = 1 ] && mut mc_tag_ch    $MC "if (m_rd_rvalid[0]) c_mrd_rv[t_head] = 1'b1;" "if (m_rd_rvalid[0]) c_mrd_rv[0] = 1'b1;"                # 讀回應都送通道 0
+[ "$NXP" = 1 ] && mut mc_tag_push  $MC "wire t_push = m_rd_req[0] && m_rd_gnt[0];" "wire t_push = m_rd_req[0];"                                      # tag 在 grant 前就記錄
+[ "$NXP" = 1 ] && mut mc_tag_in    $MC "for (int i = 0; i < NDC; i++) if (s_mrd[i]) t_in = CW'(i);" "for (int i = 0; i < NDC; i++) if (c_mrd_req[i]) t_in = CW'(i);"   # tag 記錄請求者而非得主
+[ "$NXP" = 1 ] && mut mc_hrd_line  $MC "if (s_hrd[i]) h_rd_line[0] = c_hrd_line[i];" "if (c_hrd_req[i]) h_rd_line[0] = c_hrd_line[i];"          # L2 讀位址不屬於得主
+[ "$NXP" = 1 ] && mut mc_hwr_data  $MC "if (s_hwr[i]) begin h_wr_line[0] = c_hwr_line[i]; h_wr_data[0] = c_hwr_data[i]; end" "if (s_hwr[i]) h_wr_line[0] = c_hwr_line[i]; h_wr_data[0] = c_hwr_data[0];"
+[ "$NXP" = 1 ] && mut mc_mwr_data  $MC "if (s_mwr[i]) begin m_wr_addr[0] = c_mwr_addr[i]; m_wr_data[0] = c_mwr_data[i]; end" "if (s_mwr[i]) m_wr_addr[0] = c_mwr_addr[i]; m_wr_data[0] = c_mwr_data[0];"
+[ "$NXP" = 1 ] && mut mc_mrd_addr  $MC "if (s_mrd[i]) m_rd_addr[0] = c_mrd_addr[i];" "if (c_mrd_req[i]) m_rd_addr[0] = c_mrd_addr[i];"
 mut mc_cpl_id    $MC "for (int i = 0; i < NDC; i++) if (c_sel[i]) cpl_id = c_id[i];" "for (int i = 0; i < NDC; i++) if (cv[i]) cpl_id = c_id[i];"   # 完成 id 不屬於被回報的通道
 mut mc_cv_clr    $MC "else if (c_pop && c_sel[i]) cv[i] <= 1'b0;" "else if (c_pop) cv[i] <= 1'b0;"                          # 回報一個時清掉所有完成槽
-mut rr_nolock    $RR "assign sel     = lock ? own : pick;" "assign sel     = pick;"                                       # 等待 grant 時換得主
-mut rr_gnt_all   $RR "assign gnt     = m_gnt ? sel : '0;" "assign gnt     = m_gnt ? req : '0;"                           # grant 給所有請求者
+[ "$NXP" = 1 ] && mut rr_nolock    $RR "assign sel     = lock ? own : pick;" "assign sel     = pick;"                                       # 等待 grant 時換得主
+[ "$NXP" = 1 ] && mut rr_gnt_all   $RR "assign gnt     = m_gnt ? sel : '0;" "assign gnt     = m_gnt ? req : '0;"                           # grant 給所有請求者
 mut st_dir       $TILE ".cmd_st(head.op == NPU_OP_DMA_ST)" ".cmd_st(head.op[0])"                                       # 方向解碼錯
 mut nop_id       $TILE "if (g_nop) begin nop_cv <= 1'b1; nop_id <= head.id; end" "if (g_nop) begin nop_cv <= 1'b1; end"  # NOP 完成 id 錯
+# ---- 外部埠加寬 (v6.3.17, NXP = NDC; x1mp 組態): 每個通道一組 L2 / 外部埠 ----
+if [ "$NXP" -gt 1 ]; then
+mut mp_rv_rot    $MC "assign c_mrd_rv = m_rd_rvalid;" "assign c_mrd_rv = {m_rd_rvalid[0], m_rd_rvalid[NP-1:1]};"          # 外部讀回應送到別的通道
+mut mp_rdata     $MC "assign c_mrd_data = m_rd_rdata;" "assign c_mrd_data = {NP{m_rd_rdata[0]}};"                           # 外部讀資料都取埠 0
+mut mp_hrdata    $MC "assign c_hrd_data = h_rd_data;" "assign c_hrd_data = {NP{h_rd_data[0]}};"                             # L2 讀資料都取埠 0 (ST)
+mut mp_mwr_gnt   $MC "assign c_mwr_gnt = m_wr_gnt;" "assign c_mwr_gnt = {NP{m_wr_gnt[0]}};"                                 # 外部寫 grant 取錯埠
+mut mp_hp_gnt    $TILE "assign dd_rd_gnt[j] = hh_rd_gnt[j];" "assign dd_rd_gnt[j] = hh_rd_gnt[j] || hh_rd_gnt[0];"          # L2 讀 grant 混到埠 0
+mut mp_hp_wline  $TILE "assign hh_wr_line[j] = dd_wr_line[j];" "assign hh_wr_line[j] = dd_wr_line[0];"                      # L2 寫位址取錯埠
+mut mp_core_host $CORE "assign wr_req[NCU +: NH] = h_wr_req;" "assign wr_req[NCU +: NH] = {h_wr_req[NH-2:0], h_wr_req[NH-1]};"   # host 寫埠對錯 xbar 主端
+fi
 # ---- npu_dma ----
 mut dma_outst    $DMA "(outst != (OW+1)'(OUT))" "(outst != (OW+1)'(OUT - 1) && outst != (OW+1)'(OUT))"  # 在途上限少一 (功能仍正確, 由 a_issue 抓到吞吐量損失)
 mut dma_overrun  $DMA "wire [OW:0] outst = iss[OW:0] - wr[OW:0];" "wire [OW:0] outst = {1'b0, iss[OW-1:0] - wr[OW-1:0]};"  # 在途計算溢位 → FIFO 覆蓋
