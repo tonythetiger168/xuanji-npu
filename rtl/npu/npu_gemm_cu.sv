@@ -47,6 +47,14 @@
 //   (byte j = wsh[j·S]) 並把 wsh 右移 1 byte, 寫進 B 緩衝的空槽, 湊滿 SPL 步 (或 tile 的最後一步) 算一項。
 //   一個 tile 共產生 K 步 (K 不是 Kw 的倍數時最後一個視窗只用前段)。RP = 1 時 A / B 的讀取以優先權交替
 //   (視窗讀取比 B line 多, 不能嚴格輪流), 未拿到 grant 的請求保持。
+// v6.3.19 (訓練 N2): 輸出格式 (cmd_of, docs/npu_next.md §1 XGEMM w12 / w13): 0 = 照舊 (INT32 / FP32); 1 = BF16 byte-planar;
+//   2 / 3 = FP8 E4M3 / E5M2 (E8M0 比例)。值 = 本來要寫回的 FP32 (整數命令先 INT32 → FP32, MX 時已乘比例), 再轉成輸出格式:
+//   BF16 = fp_narrow (RNE, DAZ, NaN → 0x7FC0); FP8 = fp_small_enc (與向量 ST fn3 / fn4 相同: q = x / 2^(s - 127) 飽和到最大有限值,
+//   比例 0xFF 或 NaN → NaN 碼)。版面 (cmd_ot): 0 = GEMM 的 B 版面 (C[i][j] = B[k = i][j], 列優先), 1 = A 版面 (C[i][j] = A[i][k = j]);
+//   BF16 的元素 k 佔第 2k / 2k+1 步 (低 / 高位元組, 與 cmd_bf 輸入相同)。FP8 的比例 line (cmd_os_line): B 版面用 byte 32 + j (每欄),
+//   A 版面用 byte i (每列) — 與 MX 比例 line 同格式。輸出佔 N²·2 / N² byte (BF16 / FP8) = N²/32 / N²/64 個 line, 從 C line 起連續。
+//   寫回器: (FP8: W_SO 讀輸出比例 line) → 每個 C line 在 W_WR 轉換後存進 ob (不寫 L2), tile 的最後一個 line 之後 W_OB 依序寫出。
+//   輸出格式 ≠ 0 時忽略累加 (cmd_acc)。N = 4 不支援 (一個 tile 不到一個 line; cmd_of 忽略)。
 // 低功耗: 緩衝只在讀取 grant 拍更新; npu_mma 列級 clock gating (test_en 強制開啟)。
 module npu_gemm_cu
   import npu_pkg::*;
@@ -77,6 +85,9 @@ module npu_gemm_cu
   input  logic [2:0]  cmd_kh, cmd_kw,        // 卷積: 核高 / 核寬 (1..7, SVA 假設)
   input  logic        cmd_s2,                // 卷積: 1 = 步距 2, 0 = 步距 1
   input  logic [15:0] cmd_ntx,               // 卷積: 每個輸出列的 tile 數 (0 視為 1)
+  input  logic [1:0]  cmd_of,                // v6.3.19: 輸出格式 (0 照舊, 1 BF16 planar, 2 E4M3, 3 E5M2; N = 4 忽略)
+  input  logic        cmd_ot,                // v6.3.19: 輸出版面 (0 = B 版面 / 列優先, 1 = A 版面)
+  input  logic [25:0] cmd_os_line,           // v6.3.19: FP8 輸出的比例 line
   output logic        done,                  // 一個命令的 C 已全部寫回 (保持到 done_ready)
   input  logic        done_ready,
   output logic [7:0]  done_tag,
@@ -105,7 +116,8 @@ module npu_gemm_cu
 
   // 輸入端: F_IDLE / F_RUN; 寫回器: (MX: W_SC 讀比例 line) → W_OUT 收集一個 line → (累加: W_RD 讀舊的 line) → W_WR 寫回
   typedef enum logic [1:0] { F_IDLE = 2'd0, F_RUN = 2'd1, F_NXT = 2'd2 } fst_t;   // F_NXT: 開始同一命令的下一個 tile
-  typedef enum logic [2:0] { W_IDLE = 3'd0, W_OUT = 3'd1, W_WR = 3'd2, W_DONE = 3'd3, W_RD = 3'd4, W_SC = 3'd5 } wst_t;
+  typedef enum logic [2:0] { W_IDLE = 3'd0, W_OUT = 3'd1, W_WR = 3'd2, W_DONE = 3'd3, W_RD = 3'd4, W_SC = 3'd5,
+                             W_SO = 3'd6, W_OB = 3'd7 } wst_t;   // W_SO: 讀 FP8 輸出比例 line; W_OB: 寫出轉換後的輸出
   fst_t fst;
   wst_t wst;
   logic [25:0] a_ptr, b_ptr, c_ptr;
@@ -166,6 +178,19 @@ module npu_gemm_cu
   logic [N-1:0][7:0] cv_vec;                 // 產生的 B 向量
   logic [25:0] b_ln;                         // B 讀取軌的 line
   logic [511:0] wr_d;                        // 本次寫回的 line
+  // 輸出格式 (v6.3.19)
+  localparam bit OFE = (N >= 8);             // 支援輸出格式轉換
+  localparam int OLW = (N >= 8) ? $clog2(N * N / 32) : 1;
+  logic [1:0]  of_cmd, of_pend, of_w;        // 輸入端 / 等待輸出 / 寫回器的輸出格式
+  logic        ot_cmd, ot_pend, ot_w;        // 輸出版面
+  logic [25:0] os_cmd, os_pend, os_w;        // FP8 輸出比例 line
+  logic [N-1:0][7:0] so_a, so_b;             // FP8 輸出比例 (只在 W_SO 的 grant 拍更新)
+  logic [OLW-1:0] o_ln;                      // W_OB: 目前寫出的輸出 line
+  wire  o_w  = (of_w != 2'd0);               // 寫回器的 tile 要轉換輸出格式
+  wire  o8_w = of_w[1], o8_pend = of_pend[1];
+  wire  o_last = o8_w ? (o_ln == OLW'(N * N / 64 - 1)) : (o_ln == OLW'(N * N / 32 - 1));
+  logic [15:0][15:0] ob_v;                   // 本 C line 16 個元素轉換後的值 (BF16, 或 FP8 在低位元組)
+  logic [511:0] ob_line;                     // W_OB 寫出的 line
 
   // ---------------- npu_mma ----------------
   logic mma_start, mma_busy, mma_in_idle, mma_in_valid, mma_in_ready, mma_in_last, mma_out_valid, mma_out_ready;
@@ -206,8 +231,8 @@ module npu_gemm_cu
   logic        f_rq0;                        // 取線器在埠 0 的請求
   logic [25:0] f_ln0;
   wire         g0f = rd_gnt[0] && !w_sel;    // 埠 0 的 grant 屬於取線器
-  assign w_rq  = (wst == W_RD) || (wst == W_SC);
-  wire [25:0]  w_line = (wst == W_SC) ? s_w : c_ptr;   // 寫回器讀取的 line
+  assign w_rq  = (wst == W_RD) || (wst == W_SC) || (wst == W_SO);
+  wire [25:0]  w_line = (wst == W_SC) ? s_w : (wst == W_SO) ? os_w : c_ptr;   // 寫回器讀取的 line
   assign w_sel = w_rq && !lk_f;
   assign w_gnt = rd_gnt[0] && w_sel;
   always_ff @(posedge clk or negedge rst_n)
@@ -299,7 +324,9 @@ module npu_gemm_cu
     end
   end
 
-  assign wr_req    = (wst == W_WR);
+  // 輸出格式 ≠ 0: W_WR 只把轉換結果存進 ob (不寫 L2, 視同立即完成), W_OB 寫出
+  assign wr_req    = (wst == W_WR && !o_w) || (wst == W_OB);
+  wire   w_ack     = (wst == W_WR) && (o_w || wr_gnt);   // W_WR 的一個 line 完成
   assign wr_line   = c_ptr;
   // 累加: 逐 32 bit 相加 (模 2^32)
   logic [15:0][31:0] wr_sum;
@@ -326,8 +353,43 @@ module npu_gemm_cu
     assign g = m_w ? gs : f;
     fp_add #(.E(8), .M(23)) u_add (.a(o_line[32 * e +: 32]), .b(g), .y(y));
     assign wr_mx[e] = x_w ? y : g;
+    if (OFE) begin : g_of
+      // 輸出格式轉換: BF16 (低 / 高位元組) 或 FP8 (只用 ob_lo)
+      wire [7:0]  so = ot_w ? so_a[RW'({w_ln, 4'(e)} >> RW)] : so_b[RW'({w_ln, 4'(e)})];
+      logic [15:0] h;
+      logic [7:0]  q4, q5;
+      fp_narrow #(.E(8), .MI(23), .MO(7)) u_bf (.a(g), .y(h));
+      fp_small_enc #(.E(4), .M(3), .BIAS(7),  .KMAX(8),  .MAXC(7'h7E), .NANC(8'h7F)) u_e4 (.x(g), .scale(so), .y(q4));
+      fp_small_enc #(.E(5), .M(2), .BIAS(15), .KMAX(15), .MAXC(7'h7B), .NANC(8'h7E)) u_e5 (.x(g), .scale(so), .y(q5));
+      assign ob_v[e] = !o8_w ? h : {8'h00, of_w[0] ? q5 : q4};
+    end
   end
-  assign wr_data   = (m_w || p_w) ? wr_mx : x_w ? wr_sum : wr_d;
+  assign wr_data   = (wst == W_OB) ? ob_line : (m_w || p_w) ? wr_mx : x_w ? wr_sum : wr_d;
+  if (OFE) begin : g_ob
+    // ob: tile 的輸出影像 (2·N² byte, 依輸出版面排好; W_OB 依序取 line)。元素 (i, j) → (r, c) = 版面 A ? (j, i) : (i, j);
+    //   BF16: 低位元組在 2rN + c, 高位元組在 2rN + N + c; FP8: rN + c。只在 W_WR 存入 (無 reset: 寫出前必已存滿)
+    localparam int OBW = $clog2(2 * N * N);
+    logic [2*N*N-1:0][7:0] ob;
+    always_ff @(posedge clk)
+      if (w_ack && o_w)
+        for (int e = 0; e < 16; e++) begin
+          logic [RW-1:0] i, j, r, c;
+          {i, j} = {w_ln, 4'(e)};
+          r = ot_w ? j : i; c = ot_w ? i : j;
+          if (o8_w) ob[OBW'(r) * OBW'(N) + OBW'(c)] <= ob_v[e][7:0];
+          else begin
+            ob[OBW'(r) * OBW'(2 * N) + OBW'(c)]     <= ob_v[e][7:0];
+            ob[OBW'(r) * OBW'(2 * N) + OBW'(N + c)] <= ob_v[e][15:8];
+          end
+        end
+    assign ob_line = ob[64 * o_ln +: 64];
+  end else begin : g_no_ob
+    assign ob_v = '0;
+    assign ob_line = '0;
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire no_of = ^{ot_w, so_a, so_b, ob_v};  // N = 4: 不支援輸出格式, 這些暫存器不使用
+    /* verilator lint_on UNUSEDSIGNAL */
+  end
 
   // npu_mma 在輸入 RUN 時就緒, 除了最後一步要等前一個 tile 輸出完 (a_feed_ready)
   wire feed = mma_in_valid && mma_in_ready;
@@ -339,14 +401,17 @@ module npu_gemm_cu
   // 寫回器取得下一個 tile: 有等待輸出的 tile 且寫回器閒置或本拍完成握手
   // v6.3.18: 或非最後 tile 的最後一個 line 寫完 (t_end; 直接接著寫下一個 tile, 不經 W_IDLE)
   logic w_fin;                               // 本拍寫的是 tile 的最後一個 line
-  wire t_end = (wst == W_WR) && wr_gnt && w_fin && !f_w;
+  //   輸出格式 ≠ 0 時 tile 的最後一個 line 在 W_OB 寫出
+  wire t_end = !f_w && ((w_ack && w_fin && !o_w) || (wst == W_OB && wr_gnt && o_last));
   wire take = pend && (wst == W_IDLE || (wst == W_DONE && done_ready) || t_end);
 
   // C line 組裝: 每列寫入 line 中的位置; 湊滿 RPL 列後寫回
   wst_t o_nxt;                               // W_OUT 輸出握手後的狀態 (湊滿一個 C line: 累加先讀舊值, 否則寫回)
   wst_t w_nxt;                               // W_WR 拿到 grant 後的狀態
   wst_t w_end;                               // tile 的最後一個 line 寫完: 命令的最後一個 tile → 完成, 否則下一個 tile 或閒置
-  assign w_end = f_w ? W_DONE : !pend ? W_IDLE : m_pend ? W_SC : W_OUT;
+  wst_t w_st0;                               // 寫回器取得 tile 後的第一個狀態: MX 先讀比例, FP8 輸出先讀輸出比例
+  assign w_st0 = m_pend ? W_SC : o8_pend ? W_SO : W_OUT;
+  assign w_end = f_w ? W_DONE : !pend ? W_IDLE : w_st0;
   if (CPR > 1) begin : g_cw
     // N = 32: 一列 C = 2 個 line; 前半存在 c_line, 後半存在 c_hi, 依序寫回 (c_hi 只有此組態才有)
     logic [511:0] c_hi;
@@ -361,7 +426,7 @@ module npu_gemm_cu
     always_ff @(posedge clk or negedge rst_n)
       if (!rst_n) begin c_hi <= '0; c_half <= 1'b0; end
       else if (out_fire) begin c_hi <= mma_out_vec[N-1:N/2]; c_half <= 1'b0; end   // 只在輸出拍更新
-      else if (wst == W_WR && wr_gnt) c_half <= ~c_half;
+      else if (w_ack) c_half <= ~c_half;
   end else if (RPL == 1) begin : g_c1
     assign c_line_n = mma_out_vec;
     assign o_nxt    = x_w ? W_RD : W_WR;
@@ -390,6 +455,8 @@ module npu_gemm_cu
       m_cmd <= 1'b0; m_pend <= 1'b0; m_w <= 1'b0; s_cmd <= '0; s_pend <= '0; s_w <= '0; sc_a <= '0; sc_b <= '0; w_ln <= '0;
       f_pend <= 1'b0; f_w <= 1'b0; t_left <= '0; a_base <= '0; b_base <= '0; bts <= '0; cts <= '0; k_cmd <= '0;
       sa_r <= 1'b0; sb_r <= 1'b0; fp_r <= 1'b0; bf_r <= 1'b0; u_spm <= 1'b0; a_spm <= 1'b0; s_idx <= '0; s_inf <= 1'b0; s_q <= '0;
+      of_cmd <= '0; of_pend <= '0; of_w <= '0; ot_cmd <= 1'b0; ot_pend <= 1'b0; ot_w <= 1'b0; os_cmd <= '0; os_pend <= '0; os_w <= '0;
+      so_a <= '0; so_b <= '0; o_ln <= '0;
     end else begin
       // 取線器 (緩衝只在 grant 拍寫入)
       if (a_gnt) begin buf_a[wa] <= a_dat; wa <= wa + 1'b1; a_ptr <= a_ptr + 1'b1; fa <= fa - 1'b1; end
@@ -411,7 +478,9 @@ module npu_gemm_cu
       // 輸入端
       unique case (fst)
         F_IDLE: if (cmd_valid) begin
-          a_ptr <= cmd_a_line; b_ptr <= cmd_b_line; c_cmd <= cmd_c_line; t_cmd <= cmd_tag; x_cmd <= cmd_acc;
+          a_ptr <= cmd_a_line; b_ptr <= cmd_b_line; c_cmd <= cmd_c_line; t_cmd <= cmd_tag;
+          x_cmd <= cmd_acc && !(OFE && cmd_of != 2'd0);                  // 輸出格式 ≠ 0: 忽略累加
+          of_cmd <= OFE ? cmd_of : 2'd0; ot_cmd <= cmd_ot; os_cmd <= cmd_os_line;
           m_cmd <= cmd_mx; s_cmd <= cmd_s_line; p_cmd <= cmd_fp;
           k_left <= cmd_k; fa <= FW'((32'(cmd_k) + SPL - 1) / SPL); fb <= FW'((32'(cmd_k) + SPL - 1) / SPL);
           step <= '0; wa <= '0; wb <= '0; rptr <= '0; a_cnt <= '0; b_cnt <= '0;
@@ -432,15 +501,21 @@ module npu_gemm_cu
         end
       endcase                                // 2'd3 不使用
       // 等待輸出: 最後一步餵入時移入 (此時 npu_mma 輸出端閒置 → 前一個 tile 已被寫回器取走, pend = 0)
-      if (feed_last) begin c_pend <= c_cmd; t_pend <= t_cmd; x_pend <= x_cmd; m_pend <= m_cmd; p_pend <= p_cmd; s_pend <= s_cmd; f_pend <= (t_left == '0); pend <= 1'b1; end
+      if (feed_last) begin c_pend <= c_cmd; t_pend <= t_cmd; x_pend <= x_cmd; m_pend <= m_cmd; p_pend <= p_cmd; s_pend <= s_cmd; f_pend <= (t_left == '0); pend <= 1'b1;
+                       of_pend <= of_cmd; ot_pend <= ot_cmd; os_pend <= os_cmd; end
       else if (take) pend <= 1'b0;
       // 寫回器
       // 取下一個 tile 只發生在 W_IDLE / W_DONE (wst 轉移寫在各自的 case 項, 狀態機的弧與實際可達的轉移一致)
-      if (take) begin c_ptr <= c_pend; t_w <= t_pend; x_w <= x_pend; m_w <= m_pend; p_w <= p_pend; s_w <= s_pend; f_w <= f_pend; w_ln <= '0; end
+      if (take) begin c_ptr <= c_pend; t_w <= t_pend; x_w <= x_pend; m_w <= m_pend; p_w <= p_pend; s_w <= s_pend; f_w <= f_pend; w_ln <= '0;
+                  of_w <= of_pend; ot_w <= ot_pend; os_w <= os_pend; end
       unique case (wst)
-        W_IDLE: if (take) wst <= m_pend ? W_SC : W_OUT;
+        W_IDLE: if (take) wst <= w_st0;
         W_SC: if (w_gnt) begin
           for (int i = 0; i < N; i++) begin sc_a[i] <= rd_data[0][8 * i +: 8]; sc_b[i] <= rd_data[0][256 + 8 * i +: 8]; end
+          wst <= o8_w ? W_SO : W_OUT;
+        end
+        W_SO: if (w_gnt) begin
+          for (int i = 0; i < N; i++) begin so_a[i] <= rd_data[0][8 * i +: 8]; so_b[i] <= rd_data[0][256 + 8 * i +: 8]; end
           wst <= W_OUT;
         end
         W_OUT: if (out_fire) begin
@@ -448,11 +523,17 @@ module npu_gemm_cu
           wst <= o_nxt;
         end
         W_RD: if (w_gnt) begin o_line <= rd_data[0]; wst <= W_WR; end
-        W_WR: if (wr_gnt) begin
-          if (!t_end) begin c_ptr <= c_ptr + 1'b1; w_ln <= w_ln + 1'b1; end   // t_end: take 已載入下一個 tile 的 C
-          wst <= w_nxt;
+        W_WR: if (w_ack) begin
+          if (!t_end) w_ln <= w_ln + 1'b1;                                      // t_end: take 已載入下一個 tile 的 C
+          if (!t_end && !o_w) c_ptr <= c_ptr + 1'b1;                          // 輸出格式 ≠ 0: C line 位址留給 W_OB
+          wst <= (o_w && w_fin) ? W_OB : w_nxt;
         end
-        W_DONE: if (take) wst <= m_pend ? W_SC : W_OUT; else if (done_ready) wst <= W_IDLE;
+        W_OB: if (wr_gnt) begin
+          o_ln <= o_last ? '0 : o_ln + 1'b1;
+          if (!t_end) c_ptr <= c_ptr + 1'b1;
+          if (o_last) wst <= w_end;
+        end
+        W_DONE: if (take) wst <= w_st0; else if (done_ready) wst <= W_IDLE;
       endcase
     end
   end

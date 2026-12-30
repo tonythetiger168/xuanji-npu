@@ -19,6 +19,7 @@ module npu_gemm_cu #(parameter int N = 8, parameter int SPM_L = 32 * N, localpar
   input  logic [15:0] cmd_nt, input logic [25:0] cmd_b_ts, cmd_c_ts, input logic cmd_spm,
   input  logic cmd_cv, input logic [31:0] cmd_xb, input logic [19:0] cmd_rp, input logic [23:0] cmd_cp,
   input  logic [2:0] cmd_kh, cmd_kw, input logic cmd_s2, input logic [15:0] cmd_ntx,
+  input  logic [1:0] cmd_of, input logic cmd_ot, input logic [25:0] cmd_os_line,
   output logic done, input logic done_ready, output logic [7:0] done_tag,
   output logic busy, feeding,
   output logic [RP-1:0] rd_req, output logic [RP-1:0][25:0] rd_line, input logic [RP-1:0] rd_gnt,

@@ -39,9 +39,30 @@ npu_core (XGEMM) 或 DMA (XDMA)。完成照舊回報命令的 `id`。描述子�
 | w6 | [25:0] | bts: 第 t 個 tile 的 B = w2 + t × bts (cv = 0 時) |
 | w7 | [25:0] | cts: 第 t 個 tile 的 C = w3 + t × cts |
 | w8..w11 | | 卷積參數 (§3), cv = 0 時忽略 |
+| w12 | [1:0] | of: 輸出格式 (v6.3.19, 訓練 N2): 0 = 照舊 (INT32 / FP32); 1 = BF16 byte-planar; 2 = FP8 E4M3; 3 = FP8 E5M2 |
+| | [2] | ot: 輸出版面 (of ≠ 0 時): 0 = GEMM 的 B 版面 (列優先), 1 = A 版面 (轉置) |
+| | [31:3] | 保留 |
+| w13 | [25:0] | os: FP8 輸出的 E8M0 比例 line (of = 2 / 3 時) |
 
 語意: 對 t = 0..nt−1, C_t (op)= A × B_t。A 對所有 tile 相同。MX 比例 line 對所有 tile 相同 (sb 因 tile 而異的情況須拆命令)。
 完成在最後一個 tile 的 C 全部寫回後回報一次。
+
+**輸出格式 (w12 / w13, v6.3.19, 訓練 N2)**: of ≠ 0 時 CU 寫回前把每個元素轉成窄格式, 讓 GEMM 的結果直接當下一個 GEMM 的輸入
+(訓練的前向 / 反向傳遞不必經向量引擎轉換)。
+
+- 轉換前的值 = of = 0 時本來要寫回的 FP32 (整數命令先 INT32 → FP32 (RNE), MX 時已乘上比例)。
+- BF16: RNE, 輸入 DAZ, NaN → 0x7FC0, 溢位 → ±inf (同 `fp_narrow`)。
+- FP8: q = 值 ÷ 2^(s − 127) 以 RNE 捨入到 E4M3 / E5M2 (含次正規數); 超過最大有限值 (含 ±inf) 飽和到 ±最大值
+  (E4M3 448、E5M2 57344, 同 PTX `cvt.satfinite`); NaN 或 s = 0xFF → NaN 碼 (E4M3 0x7F、E5M2 0x7E); 輸入 DAZ。
+  與向量引擎 ST fn3 / fn4 (`fp_small_enc`) 完全相同。比例 s 取自 os line (與 MX 比例 line 同格式): B 版面每欄 j 用 byte 32 + j,
+  A 版面每列 i 用 byte i。
+- 版面: B 版面 = C[i][j] 當下一個 GEMM 的 B[k = i][j]; A 版面 = C[i][j] 當 A[i][k = j] (即寫出 Cᵀ 的 GEMM 版面, 反向傳遞
+  的 dW = Xᵀ·dY / dX = dY·Wᵀ 不必另外轉置)。FP8 的元素 (k, x) 在 byte k·N + x; BF16 的元素 k 佔第 2k / 2k+1 步
+  (低 / 高位元組, 與 GEMM 的 bf = 1 輸入相同): 低位元組在 2k·N + x, 高位元組在 (2k+1)·N + x。
+- 輸出佔 2N² / N² byte (BF16 / FP8) = N²/32 / N²/64 個 line, 從 C_t 的起點連續; C 區其餘的 line 不寫。
+- of ≠ 0 時 acc 必須為 0 (累加到窄格式沒有意義), N 必須 >= 8 (Nano 的一個 tile 不到一個 line); 不合法 → 當 NOP 完成。
+- RTL: 寫回器 FP8 時先讀 os line (`W_SO`, 同 MX 比例 line 的讀取方式), 每個 C line 在 `W_WR` 轉換後存進 CU 內的輸出緩衝
+  (2N² byte, 依版面排列; 不寫 L2), tile 的最後一個 line 之後 `W_OB` 依序寫出。
 
 ### 1.2 XDMA (`xop = 1`)
 
@@ -197,6 +218,16 @@ subsystem CRV: 隨機 N 的倍數列數、n0、es1、LD 後以一般 GEMM 驗證
 | SVA | F_NXT 恰一拍且只在非最後 tile 之後; 只有最後 tile 回報 done; spm tile 不讀 L2 的 A; SPM 只在 tile 0 的 A grant 拍寫; 每個命令的第一個 tile 從 L2 讀; 緩衝帳 (A 含在途的 SPM 讀取) |
 | cover / covergroup | 換 tile、spm 換 tile、容量退回、SPM 連續讀、SPM 滿、寫回器同拍接下一個 tile / 先閒置、多 tile 時新命令進來 |
 | mutant | SPM 位址差一、tile 0 不寫 SPM、tile 1 起仍讀 L2、bts / cts 不累加、最後 tile 前就 done、F_NXT 不重載 A 指標 |
+
+### 6.1b GEMM 輸出格式 (w12 / w13, v6.3.19)
+
+| 項目 | 內容 |
+|---|---|
+| 刺激 | `npu_gemm_cu_tb` (N = 8 / 16 / 32): 約 1/3 命令 of = 1..3、版面隨機, 與整數 / MX / FP8 / BF16 / 多 tile / spm / 卷積並用; cmd_acc 隨機 (應被忽略); FP8 比例多依每列 / 每欄最大值選 (落在可表示範圍), 偶爾隨機 / 0xFF; N = 4 時 cmd_of 隨機 (應被忽略)。`npu_core_tb`: 約 1/4 命令。`npu_ss_tb`: 描述子 w12 / w13 隨機 (含 acc = 1 / N = 4 → NOP), 輸出比例 line 有時與 MX 比例 line 相同 |
+| 參考 | `dv/npu/npu_of_ref.svh`: BF16 依定義, FP8 以實數 (double) 找最近的碼 (平手取偶數碼) 再飽和 — 與 RTL 的位元運算獨立; 寫回只能落在輸出佔的 line |
+| SVA | W_SO 只在 FP8、W_OB 只在 of ≠ 0; of ≠ 0 時 W_WR 不發 L2 寫入、不累加; 輸出比例在第一個 npu_mma 輸出前讀到且只讀一次; t_end / done 在 W_OB 的最後一個 line 之後 |
+| cover / covergroup | MX 比例後接輸出比例、W_SO 等 grant / 與取線重疊、W_OB 等 grant / 同拍接下一個 tile / 與餵入重疊; of × 版面、of × 來源 (INT32 / FP / MX / MXFP) |
+| mutant | 版面不轉置、BF16 高 / 低位元組對調、FP8 比例用錯 (列 / 欄)、E4M3 / E5M2 選錯、W_OB line 數差一、FP8 不讀比例、of ≠ 0 仍累加、W_WR 仍寫 L2 |
 
 ### 6.2 卷積 (隱式 im2col)
 

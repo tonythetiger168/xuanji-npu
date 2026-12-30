@@ -35,11 +35,16 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   input logic [$clog2(64 / N)-1:0] bs,
   input logic [((N == 32) ? 2 : 1)-1:0] rl, cv_nl,
   input logic [25:0] cv_ln,
+  // v6.3.19 輸出格式
+  input logic [1:0] of_w,
+  input logic ot_w, o_w, o8_w, o8_pend, o_last, w_ack,
+  input logic [25:0] os_w,
   input logic mma_busy, mma_in_idle, mma_in_valid, mma_in_last, mma_in_ready, mma_out_valid, mma_out_ready
 );
   localparam int SPL = 64 / N;
   localparam logic [1:0] F_IDLE = 2'd0, F_RUN = 2'd1, F_NXT = 2'd2;
-  localparam logic [2:0] W_IDLE = 3'd0, W_OUT = 3'd1, W_WR = 3'd2, W_DONE = 3'd3, W_RD = 3'd4, W_SC = 3'd5;
+  localparam logic [2:0] W_IDLE = 3'd0, W_OUT = 3'd1, W_WR = 3'd2, W_DONE = 3'd3, W_RD = 3'd4, W_SC = 3'd5,
+                         W_SO = 3'd6, W_OB = 3'd7;
   default clocking cb @(posedge clk); endclocking
   // clk 可能是閘控時脈: 非同步 reset 若落在兩個取樣沿之間, 取樣時 rst_n 已回到 1, 但 $past 跨過了 reset。
   // rst_seen 在 reset 時非同步設定、下一個取樣沿清除, 讓跨過 reset 的嘗試被停用。
@@ -56,7 +61,7 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   // 等待輸出的 tile 只在寫回器可取時移出; 最後一步餵入時等待槽必空 (npu_mma 輸出端閒置 → 已被取走)
   a_pend_free:   assert property (feed_last |-> !pend);
   a_take:        assert property (take == (pend && (wst == W_IDLE || (wst == W_DONE && done_ready) || t_end)));
-  a_t_end:       assert property (t_end == (wst == W_WR && wr_gnt && w_fin && !f_w));
+  a_t_end:       assert property (t_end == (!f_w && ((w_ack && w_fin && !o_w) || (wst == W_OB && wr_gnt && o_last))));
   a_out_ready:   assert property (mma_out_ready == (wst == W_OUT));
   // 寫回器閒置時 npu_mma 不輸出 (輸出的 tile 必已被寫回器取走)
   a_out_owned:   assert property (mma_out_valid |-> wst != W_IDLE);
@@ -164,10 +169,10 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   // ---- 累加 (v6.3.14): 寫回器讀舊的 C ----
   // 埠 0 的佔用: 取線器已發出未拿到 grant 的請求先完成 (請求保持另由 a_rd_hold 檢查); 寫回器讀的是正要寫的 line
   a_lk_f:        assert property (lk_f |-> !w_sel);
-  a_wrd_line:    assert property (w_sel |-> rd_req[0] && rd_line[0] == ((wst == W_SC) ? s_w : c_ptr));
+  a_wrd_line:    assert property (w_sel |-> rd_req[0] && rd_line[0] == ((wst == W_SC) ? s_w : (wst == W_SO) ? os_w : c_ptr));
   a_wrd_only:    assert property (wst == W_RD |-> x_w);                     // 只有累加命令讀舊的 C
   a_wsc_only:    assert property (wst == W_SC |-> m_w);                     // 只有 MX 命令讀比例 line
-  a_w_rq:        assert property (w_rq == (wst == W_RD || wst == W_SC));
+  a_w_rq:        assert property (w_rq == (wst == W_RD || wst == W_SC || wst == W_SO));
   // 每個累加寫回之前, 剛讀過同一個 line (檢查器記錄寫回器的讀取 grant)
   logic        f_rv;
   logic [25:0] f_rl;
@@ -189,12 +194,33 @@ module npu_gemm_cu_sva #(parameter int N = 8,
     else if (w_gnt && wst == W_SC) f_sv <= 1'b1;
   a_mx_sc_first: assert property (mma_out_valid && mma_out_ready && m_w |-> f_sv);
   a_mx_sc_once:  assert property (wst == W_SC |-> !f_sv);
-  a_mx_take:     assert property (take |=> wst == ($past(m_pend) ? W_SC : W_OUT));
+  a_mx_take:     assert property (take |=> wst == ($past(m_pend) ? W_SC : $past(o8_pend) ? W_SO : W_OUT));
   c_sc_wait_f:   cover property (wst == W_SC && lk_f);
   c_sc_ovl:      cover property (w_gnt && wst == W_SC && fst == F_RUN);     // 讀比例與下一個命令的取線重疊
   c_sc_stall:    cover property (wst == W_SC && w_sel && !rd_gnt[0]);
   // done 只在含最後一列的 line 寫回 grant 之後出現
-  a_done_after_wr: assert property (done && !$past(done) |-> $past(wst == W_WR && wr_gnt && lr));
+  a_done_after_wr: assert property (done && !$past(done) |-> $past((wst == W_WR && wr_gnt && lr && !o_w) || (wst == W_OB && wr_gnt && o_last)));
+  // ---- 輸出格式 (v6.3.19): W_WR 只存進 ob (不寫 L2), W_OB 寫出; FP8 先讀輸出比例 line (一次) ----
+  a_of_n4:       assert property (N == 4 |-> of_w == 2'd0);
+  a_of_noacc:    assert property (o_w |-> !x_w);
+  a_so_only:     assert property (wst == W_SO |-> o8_w);
+  a_ob_only:     assert property (wst == W_OB |-> o_w);
+  a_of_nowr:     assert property (wst == W_WR && o_w |-> !wr_req && w_ack);
+  a_wr_req:      assert property (wr_req == ((wst == W_WR && !o_w) || wst == W_OB));
+  a_ob_last:     assert property (wst == W_OB && wr_gnt && o_last |=> wst != W_OB);
+  logic f_so;
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) f_so <= 1'b0;
+    else if (take) f_so <= 1'b0;
+    else if (w_gnt && wst == W_SO) f_so <= 1'b1;
+  a_so_first:    assert property (mma_out_valid && mma_out_ready && o8_w |-> f_so);
+  a_so_once:     assert property (wst == W_SO |-> !f_so);
+  c_sc_so:       cover property (wst == W_SO && $past(wst == W_SC));         // MX + FP8 輸出: 先讀 MX 比例再讀輸出比例
+  c_so_ovl:      cover property (w_gnt && wst == W_SO && fst == F_RUN);
+  c_so_stall:    cover property (wst == W_SO && w_sel && !rd_gnt[0]);
+  c_ob_stall:    cover property (wst == W_OB && !wr_gnt);
+  c_ob_take:     cover property (take && t_end && wst == W_OB);              // 多 tile: 輸出寫完同拍取下一個 tile
+  c_ob_ovl:      cover property (feed && wst == W_OB);
 
   // ---------------- cover / covergroup ----------------
   c_rd_stall:    cover property (rd_req != '0 && rd_gnt != rd_req);
@@ -250,7 +276,7 @@ module npu_gemm_cu_sva #(parameter int N = 8,
     assign l_neg[e]  = v[31] && v[30:23] != 8'hFF;
     assign l_norm[e] = v[30:23] != 8'hFF && v[30:23] != '0;
   end
-  covergroup cg_mx @(posedge clk iff (rst_n && wr_req && wr_gnt && m_w));
+  covergroup cg_mx @(posedge clk iff (rst_n && wr_req && wr_gnt && m_w && !o_w));
     cp_inf:  coverpoint (l_inf != '0)  { bins yes = {1'b1}; }
     cp_zero: coverpoint (l_zero != '0) { bins yes = {1'b1}; }
     cp_nan:  coverpoint (l_nan != '0)  { bins yes = {1'b1}; }
@@ -263,7 +289,7 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   for (genvar e = 0; e < 16; e++) begin : g_nz
     assign l_nz[e] = wr_data[32 * e +: 32] == 32'h8000_0000;
   end
-  covergroup cg_fp @(posedge clk iff (rst_n && wr_req && wr_gnt && p_w));
+  covergroup cg_fp @(posedge clk iff (rst_n && wr_req && wr_gnt && p_w && !o_w));
     cp_inf:  coverpoint (l_inf != '0)  { bins yes = {1'b1}; }
     cp_zero: coverpoint (l_zero != '0) { bins yes = {1'b1}; }
     cp_nz:   coverpoint (l_nz != '0)   { bins yes = {1'b1}; }
@@ -279,6 +305,16 @@ module npu_gemm_cu_sva #(parameter int N = 8,
     cp_kw: coverpoint kw_r { bins kw[] = {[1:7]}; }
     x_s_kw: cross cp_s2, cp_kw;
   endgroup
+  covergroup cg_of @(posedge clk iff (rst_n && wr_req && wr_gnt && wst == W_OB && o_last));
+    cp_of: coverpoint of_w { bins bf16 = {1}; bins e4m3 = {2}; bins e5m2 = {3}; }
+    cp_ot: coverpoint ot_w;
+    cp_src: coverpoint {m_w, p_w} { bins int32 = {2'b00}; bins fp = {2'b01}; bins mx = {2'b10}; bins mxfp = {2'b11}; }
+    x_of_ot: cross cp_of, cp_ot;
+    x_of_src: cross cp_of, cp_src;
+  endgroup
+  if (N >= 8) begin : g_cg_of
+    cg_of u_cg_of = new;
+  end
   cg_cv  u_cg_cv  = new;
   cg_fp  u_cg_fp  = new;
   cg_cmd u_cg_cmd = new;

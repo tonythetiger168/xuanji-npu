@@ -20,6 +20,7 @@
 //           +perf_dma=L: DMA 吞吐量量測 (外部埠全速, 讀取延遲固定 L 拍)
 //=============================================================================
 `include "npu_fp_ref.svh"
+`include "npu_of_ref.svh"
 module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB = 4, parameter int DEPTH = 1024,
                     parameter int OUT = 32, parameter int NDC = 2, parameter int NXP = 1);
   import npu_pkg::*;
@@ -254,7 +255,9 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
   endfunction
 
   // GEMM 參考 (一個 tile): fp / bf = 浮點 (FP8; sa / sb = E5M2) / BF16; mx = MX 區塊比例 (比例 line = sl); acc = 累加
-  function automatic void gemm_ref(logic [25:0] a, b, cc, int k, bit sa, sb, acc, mx, fp, bf, logic [25:0] sl);
+  // v6.3.19: of ≠ 0 = 輸出格式 (BF16 planar / FP8, 版面 ot, FP8 輸出比例 line os; dv/npu/npu_of_ref.svh), 只寫 N²/32 / N²/64 個 line
+  function automatic void gemm_ref(logic [25:0] a, b, cc, int k, bit sa, sb, acc, mx, fp, bf, logic [25:0] sl,
+                                   int of, bit ot, logic [25:0] os);
     logic [31:0] C [];
     int nn, cl;                         // 迴圈上界用執行期變數: 常數上界會在每個內嵌點展開 N×N 份
     nn = N; cl = CL;
@@ -269,10 +272,23 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       end
       C[i * N + j] = fpr_elem(fp, fpr_dot(k, av, bv, sa, sb, fp, bf), mx, rl2[l2i(sl)][8 * i +: 8], rl2[l2i(sl)][256 + 8 * j +: 8], acc, old);
     end
-    for (int l = 0; l < cl; l++) for (int e = 0; e < 16; e++) rl2[l2i(cc + 26'(l))][e * 32 +: 32] = C[l * 16 + e];
+    if (of == 0) for (int l = 0; l < cl; l++) for (int e = 0; e < 16; e++) rl2[l2i(cc + 26'(l))][e * 32 +: 32] = C[l * 16 + e];
+    else for (int i = 0; i < nn; i++) for (int j = 0; j < nn; j++) begin
+      logic [31:0] w = (!fp && !mx) ? mx_i2f(C[i * N + j]) : C[i * N + j];
+      int p, cls;
+      if (of == 1) begin
+        logic [15:0] h = ofr_bf16(w);
+        p = ofr_pos(N, i, j, ot, 0, 1); rl2[l2i(cc + 26'(p / 64))][(p % 64) * 8 +: 8] = h[7:0];
+        p = ofr_pos(N, i, j, ot, 1, 1); rl2[l2i(cc + 26'(p / 64))][(p % 64) * 8 +: 8] = h[15:8];
+      end else begin
+        p = ofr_pos(N, i, j, ot, 0, 0);
+        rl2[l2i(cc + 26'(p / 64))][(p % 64) * 8 +: 8] = ofr_f8(w, rl2[l2i(os)][(ot ? i : 32 + j) * 8 +: 8], of == 3, cls);
+      end
+    end
   endfunction
   // XCMD 描述子 (v6.3.18, docs/npu_next.md §1): XGEMM 欄位
-  typedef struct { bit ok; int k, nt; bit sa, sb, acc, mx, fp, bf, spm; logic [25:0] a, b, c, s, bts, cts; } xg_t;
+  typedef struct { bit ok; int k, nt; bit sa, sb, acc, mx, fp, bf, spm; logic [25:0] a, b, c, s, bts, cts;
+                   int of, wl; bit ot; logic [25:0] os; } xg_t;   // of / ot / os: v6.3.19 輸出格式 (w12 / w13); wl: 每個 tile 寫的 line 數
   function automatic xg_t xg_dec(logic [511:0] d);
     xg_t x;
     logic [3:0] kh, kw; logic [1:0] st;
@@ -284,8 +300,13 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     x.sa = d[8]; x.sb = d[9]; x.acc = d[10]; x.mx = d[11]; x.fp = d[12]; x.bf = d[13]; x.spm = d[14];
     x.a = d[32 +: 26]; x.b = d[64 +: 26]; x.c = d[96 +: 26]; x.s = d[128 +: 26];
     x.nt = (d[160 +: 16] == 0) ? 1 : int'(d[160 +: 16]); x.bts = d[192 +: 26]; x.cts = d[224 +: 26];
+    // 輸出格式 ≠ 0 須 N >= 8 且不累加 (同 orca_npu_ss)
+    x.of = int'(d[384 +: 2]); x.ot = d[386]; x.os = d[416 +: 26];
+    x.ok = x.ok && (x.of == 0 || (N >= 8 && !x.acc));
+    x.wl = (x.of == 0) ? CL : (x.of == 1) ? N * N / 32 : N * N / 64;
     return x;
   endfunction
+  int unsigned n_xof = 0;
   int unsigned n_xg = 0, n_xg_mt = 0, n_xnop = 0, n_xd = 0, n_xtr = 0, n_xcv = 0, n_xtr_e[3] = '{0, 0, 0};
   // XDMA 描述子 (v6.3.18): 欄位與合法性 (同 orca_npu_ss); 每個外部 line 的 (外部, L2) 位址表
   typedef struct { bit ok, st, tr; int fmt, tes, n0, n1, n2; logic [31:0] ext, es1, es2; logic [25:0] l2, ls1, ls2; } xd_t;
@@ -344,8 +365,9 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     int f = 0, nl = 0, ng = 0;            // 解碼格式 / 搬移 line 數 / GEMM tile 數
     xd_t xd;
     xg_t xg;
-    logic [25:0] ga = '0, gb = '0, gc = '0, gs = '0, gbt = '0, gct = '0;
-    int gk = 0;
+    logic [25:0] ga = '0, gb = '0, gc = '0, gs = '0, gbt = '0, gct = '0, gos = '0;
+    int gk = 0, gof = 0;
+    bit got = 0;
     bit gsa = 0, gsb = 0, gacc = 0, gmx = 0, gfp = 0, gbf = 0;
     case (c.op)
       NPU_OP_DMA_LD, NPU_OP_DMA_ST: begin mv = 1; st = (c.op == NPU_OP_DMA_ST); f = dma_fmt(c); nl = dma_nl(c); end
@@ -360,6 +382,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
         if (xg.ok) begin
           ng = xg.nt; ga = xg.a; gb = xg.b; gc = xg.c; gk = xg.k; gsa = xg.sa; gsb = xg.sb;
           gacc = xg.acc; gmx = xg.mx; gfp = xg.fp; gbf = xg.bf; gs = xg.s; gbt = xg.bts; gct = xg.cts;
+          gof = xg.of; got = xg.ot; gos = xg.os;
         end
         if (xd.ok && xd.tr) xtr_ref(xd);
         else if (xd.ok) begin mv = 1; xm = 1; st = xd.st; f = xd.fmt; nl = xd.n0 * xd.n1 * xd.n2; end
@@ -387,7 +410,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     end
     ref_ks += longint'(gk) * longint'(ng);
     for (int t = 0; t < ng; t++)
-      gemm_ref(ga, gb + 26'(t) * gbt, gc + 26'(t) * gct, gk, gsa, gsb, gacc, gmx, gfp, gbf, gs);
+      gemm_ref(ga, gb + 26'(t) * gbt, gc + 26'(t) * gct, gk, gsa, gsb, gacc, gmx, gfp, gbf, gs, gof, got, gos);
     case (c.op)
       NPU_OP_VEC: vec_exec(c);
       NPU_OP_KV:  kv_exec(c);
@@ -447,12 +470,13 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
           for (int l = 0; l < (x.k + SPL - 1) / SPL; l++) f.l2r.push_back(l2i(x.a + 26'(l)));
           for (int t = 0; t < x.nt; t++) begin
             for (int l = 0; l < (x.k + SPL - 1) / SPL; l++) f.l2r.push_back(l2i(x.b + 26'(t) * x.bts + 26'(l)));
-            for (int l = 0; l < CL; l++) begin
+            for (int l = 0; l < x.wl; l++) begin
               f.l2w.push_back(l2i(x.c + 26'(t) * x.cts + 26'(l)));
               if (x.acc) f.l2r.push_back(l2i(x.c + 26'(t) * x.cts + 26'(l)));
             end
           end
           if (x.mx) f.l2r.push_back(l2i(x.s));
+          if (x.of >= 2) f.l2r.push_back(l2i(x.os));                                   // FP8 輸出比例 line
         end
       end
       NPU_OP_VEC: for (int i = 0; i < int'(c.k); i++) begin                  // 程式 line + 指令的 LD / ST
@@ -663,14 +687,19 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     nb = ((nt == 0) ? 1 : nt);
     d[32 +: 26] = pick_l2(al); d[64 +: 26] = rnd(10) ? d[32 +: 26] : pick_l2(al + (nb - 1) * bts);
     d[128 +: 26] = pick_l2(1);
-    // C tile 不可與 A / B tile / 比例 line 重疊
+    // v6.3.19 輸出格式 (w12 / w13): 約 1/3 of ≠ 0 (多半不累加; 累加或 N = 4 → NOP), 輸出比例 line 有時與 MX 比例 line 相同
+    d[384 +: 32] = {29'($urandom()), 1'($urandom()), rnd(35) ? 2'(ur(1, 3)) : 2'd0};
+    if (d[385:384] != 2'd0 && rnd(85)) d[10] = 1'b0;
+    d[416 +: 32] = {6'($urandom()), rnd(30) ? d[128 +: 26] : pick_l2(1)};
+    // C tile 不可與 A / B tile / 比例 line / 輸出比例 line 重疊
     ok = 0;
     for (int tries = 0; tries < 50 && !ok; tries++) begin
       d[96 +: 26] = pick_l2((nb - 1) * cts + CL);
       ok = 1;
       for (int t = 0; t < nb && ok; t++) begin
         int c0l = l2i(d[96 +: 26] + 26'(t * cts));
-        if (!disjoint(c0l, CL, l2i(d[32 +: 26]), al) || !disjoint(c0l, CL, l2i(d[128 +: 26]), 1)) ok = 0;
+        if (!disjoint(c0l, CL, l2i(d[32 +: 26]), al) || !disjoint(c0l, CL, l2i(d[128 +: 26]), 1) ||
+            !disjoint(c0l, CL, l2i(d[416 +: 26]), 1)) ok = 0;
         for (int u = 0; u < nb && ok; u++) if (!disjoint(c0l, CL, l2i(d[64 +: 26] + 26'(u * bts)), al)) ok = 0;
       end
     end
@@ -724,7 +753,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     begin
       xg_t x = xg_dec(d);
       xd_t y = xd_dec(d);
-      if (x.ok) begin n_xg++; n_xg_mt += (x.nt > 1); n_xcv += d[15]; end else if (y.ok) begin n_xd++; n_xtr += y.tr; if (y.tr) n_xtr_e[y.tes]++; end else n_xnop++;
+      if (x.ok) begin n_xg++; n_xg_mt += (x.nt > 1); n_xcv += d[15]; n_xof += (x.of != 0); end else if (y.ok) begin n_xd++; n_xtr += y.tr; if (y.tr) n_xtr_e[y.tes]++; end else n_xnop++;
     end
   endfunction
 
@@ -1563,6 +1592,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       x_dir = 0;
     end
     vec_k0();
+    $display("NPUSS: XGEMM with output format (BF16 / FP8) %0d", n_xof);
     $display("NPUSS: N=%0d NCU=%0d NB=%0d seed=%0d batches=%0d cmds=%0d (KV %0d MOE %0d XGEMM %0d (multi-tile %0d conv %0d) XDMA %0d (transpose %0d: 1/2/4 B %0d/%0d/%0d) XCMD-NOP %0d) resets=%0d errors=%0d",
              N, NCU, NB, seed, n_batch, n_cmds, n_kv, n_moe, n_xg, n_xg_mt, n_xcv, n_xd, n_xtr, n_xtr_e[0], n_xtr_e[1], n_xtr_e[2], n_xnop, n_rst, n_err);
     if (n_batch >= 20 && (n_xg == 0 || n_xg_mt == 0 || n_xnop == 0 || n_xd == 0 || n_xtr == 0)) begin $display("ERROR: XCMD not exercised"); n_err++; end
