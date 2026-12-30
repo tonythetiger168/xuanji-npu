@@ -174,7 +174,7 @@ if [ $N -ge 8 ]; then
   mut of_nol      $CU "wire  o_last = o8_w ? (o_ln == OLW'(N * N / 64 - 1))" "wire  o_last = 1'b0 ? (o_ln == OLW'(N * N / 64 - 1))"   # FP8 寫出 BF16 的 line 數
   mut of_noso     $CU "assign w_st0 = m_pend ? W_SC : o8_pend ? W_SO : W_OUT;" "assign w_st0 = m_pend ? W_SC : W_OUT;"   # FP8 不讀輸出比例 (非 MX)
   mut of_sc_so    $CU "wst <= o8_w ? W_SO : W_OUT;" "wst <= W_OUT;"                                                      # MX 之後不讀輸出比例
-  mut of_acc      $CU "x_cmd <= cmd_acc && !(OFE && cmd_of != 2'd0);" "x_cmd <= cmd_acc;"                                 # 輸出格式仍累加
+  mut of_acc      $CU "x_cmd <= cmd_acc && ((cmd_of & OFM) == 2'd0);" "x_cmd <= cmd_acc;"                                 # 輸出格式仍累加
   mut of_wrl2     $CU "assign wr_req    = (wst == W_WR && !o_w) || (wst == W_OB);" "assign wr_req    = (wst == W_WR) || (wst == W_OB);"   # W_WR 仍寫 L2 (FP32)
   mut of_pend     $CU "of_pend <= of_cmd;" "of_pend <= cmd_of;"                                                           # 輸出格式取自埠上 (下一個命令)
   mut of_ot_pend  $CU "ot_pend <= ot_cmd;" "ot_pend <= cmd_ot;"                                                           # 版面取自埠上
@@ -186,7 +186,7 @@ if [ $N -ge 8 ]; then
   mut of_src      $CU "u_bf (.a(g), .y(h));" "u_bf (.a(f), .y(h));"                                                       # BF16 轉換用未乘 MX 比例的值
   mut of_sel      $CU "assign wr_data   = (wst == W_OB) ? ob_line :" "assign wr_data   = 1'b0 ? ob_line :"                 # W_OB 寫出 FP32
 else
-  mut of_n4       $CU "of_cmd <= OFE ? cmd_of : 2'd0;" "of_cmd <= cmd_of;"                                                # Nano 未忽略輸出格式
+  mut of_n4       $CU "of_cmd <= cmd_of & OFM;" "of_cmd <= cmd_of;"                                                # Nano 未忽略輸出格式
 fi
 if [ $N -eq 32 ]; then   # 雙讀取埠 (RP = 2) 與一列兩個 C line
   mut cu_no_rgnt  $CU "assign a_gnt = g0f; assign b_gnt = rd_gnt[1];" "assign a_gnt = rd_req[0] && !w_sel; assign b_gnt = rd_gnt[1];"  # A 埠不等讀取 grant

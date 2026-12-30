@@ -180,6 +180,7 @@ module npu_gemm_cu
   logic [511:0] wr_d;                        // 本次寫回的 line
   // 輸出格式 (v6.3.19)
   localparam bit OFE = (N >= 8);             // 支援輸出格式轉換
+  localparam logic [1:0] OFM = OFE ? 2'b11 : 2'b00;   // cmd_of 的遮罩 (N = 4: 一律 0)
   localparam int OLW = (N >= 8) ? $clog2(N * N / 32) : 1;
   logic [1:0]  of_cmd, of_pend, of_w;        // 輸入端 / 等待輸出 / 寫回器的輸出格式
   logic        ot_cmd, ot_pend, ot_w;        // 輸出版面
@@ -411,7 +412,11 @@ module npu_gemm_cu
   wst_t w_end;                               // tile 的最後一個 line 寫完: 命令的最後一個 tile → 完成, 否則下一個 tile 或閒置
   wst_t w_st0;                               // 寫回器取得 tile 後的第一個狀態: MX 先讀比例, FP8 輸出先讀輸出比例
   assign w_st0 = m_pend ? W_SC : o8_pend ? W_SO : W_OUT;
-  assign w_end = f_w ? W_DONE : !pend ? W_IDLE : w_st0;
+  // W_WR 結束 tile 時 (輸出格式 = 0): 等待輸出的 tile 若不是命令的最後一個之後的 tile, 就是同一命令的下一個 tile (格式相同),
+  // 不會需要讀 FP8 輸出比例 → 不經 W_SO (SVA a_of_same); W_OB 結束 tile 時用 w_end_o
+  wst_t w_end_o;
+  assign w_end   = f_w ? W_DONE : !pend ? W_IDLE : m_pend ? W_SC : W_OUT;
+  assign w_end_o = f_w ? W_DONE : !pend ? W_IDLE : w_st0;
   if (CPR > 1) begin : g_cw
     // N = 32: 一列 C = 2 個 line; 前半存在 c_line, 後半存在 c_hi, 依序寫回 (c_hi 只有此組態才有)
     logic [511:0] c_hi;
@@ -479,8 +484,8 @@ module npu_gemm_cu
       unique case (fst)
         F_IDLE: if (cmd_valid) begin
           a_ptr <= cmd_a_line; b_ptr <= cmd_b_line; c_cmd <= cmd_c_line; t_cmd <= cmd_tag;
-          x_cmd <= cmd_acc && !(OFE && cmd_of != 2'd0);                  // 輸出格式 ≠ 0: 忽略累加
-          of_cmd <= OFE ? cmd_of : 2'd0; ot_cmd <= cmd_ot; os_cmd <= cmd_os_line;
+          x_cmd <= cmd_acc && ((cmd_of & OFM) == 2'd0);                   // 輸出格式 ≠ 0: 忽略累加
+          of_cmd <= cmd_of & OFM; ot_cmd <= cmd_ot; os_cmd <= cmd_os_line;
           m_cmd <= cmd_mx; s_cmd <= cmd_s_line; p_cmd <= cmd_fp;
           k_left <= cmd_k; fa <= FW'((32'(cmd_k) + SPL - 1) / SPL); fb <= FW'((32'(cmd_k) + SPL - 1) / SPL);
           step <= '0; wa <= '0; wb <= '0; rptr <= '0; a_cnt <= '0; b_cnt <= '0;
@@ -531,7 +536,7 @@ module npu_gemm_cu
         W_OB: if (wr_gnt) begin
           o_ln <= o_last ? '0 : o_ln + 1'b1;
           if (!t_end) c_ptr <= c_ptr + 1'b1;
-          if (o_last) wst <= w_end;
+          if (o_last) wst <= w_end_o;
         end
         W_DONE: if (take) wst <= w_st0; else if (done_ready) wst <= W_IDLE;
       endcase

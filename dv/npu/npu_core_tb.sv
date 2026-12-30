@@ -385,7 +385,7 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
     wait (!busy);
     prepare(ur(1, 2 * SPL), x, id, 2);
     // C 區與比例 line 之後第一個與 C 第一個 line 同 bank 的 line (雜湊對應; 仍在本命令的 slot 內)
-    scr = x.s + 26'd1;                      // 多 tile: C tiles 之後是比例 line, 再之後
+    scr = x.s + 26'd2;                      // 多 tile: C tiles 之後是比例 line、FP8 輸出比例 line (v6.3.19), 再之後
     while (npu_l2_bank(scr, $clog2(NB), $clog2(DEPTH)) != npu_l2_bank(x.c, $clog2(NB), $clog2(DEPTH))) scr++;
     fork
       begin issue(x, id); end

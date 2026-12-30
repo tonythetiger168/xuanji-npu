@@ -36,7 +36,7 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   input logic [((N == 32) ? 2 : 1)-1:0] rl, cv_nl,
   input logic [25:0] cv_ln,
   // v6.3.19 輸出格式
-  input logic [1:0] of_w,
+  input logic [1:0] of_w, of_pend,
   input logic ot_w, o_w, o8_w, o8_pend, o_last, w_ack,
   input logic [25:0] os_w,
   input logic mma_busy, mma_in_idle, mma_in_valid, mma_in_last, mma_in_ready, mma_out_valid, mma_out_ready
@@ -203,6 +203,7 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   // ---- 輸出格式 (v6.3.19): W_WR 只存進 ob (不寫 L2), W_OB 寫出; FP8 先讀輸出比例 line (一次) ----
   a_of_n4:       assert property (N == 4 |-> of_w == 2'd0);
   a_of_noacc:    assert property (o_w |-> !x_w);
+  a_of_same:     assert property ((wst == W_WR || wst == W_OB) && pend && !f_w |-> of_pend == of_w);         // 非最後 tile 之後等待的是同一命令的 tile (W_WR 的 w_end 不經 W_SO)
   a_so_only:     assert property (wst == W_SO |-> o8_w);
   a_ob_only:     assert property (wst == W_OB |-> o_w);
   a_of_nowr:     assert property (wst == W_WR && o_w |-> !wr_req && w_ack);
