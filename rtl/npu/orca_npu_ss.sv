@@ -148,8 +148,7 @@ module orca_npu_ss
       unique case (x_st)
         X_IDLE: if (go && h_x) x_st <= X_RD;
         X_RD:   if (x_rd_gnt) begin xd <= h_rd_data; x_st <= X_RDY; end   // 描述子只在 grant 拍載入
-        X_RDY:  if (q_pop) x_st <= X_IDLE;
-        default: ;
+        default: if (q_pop) x_st <= X_IDLE;            // X_RDY (2'd3 不會出現)
       endcase
     end
   end
