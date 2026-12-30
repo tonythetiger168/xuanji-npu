@@ -4,7 +4,7 @@
 #   以「模組層級」合併 (同一模組在不同 TB / 不同 instance 的同一點合併; generate 範圍仍分開),
 #   line / branch / expr / toggle / FSM / SVA cover / covergroup 套用 dv/npu/waivers.txt 後要求 100%。
 # 需求: Verilator >= 5.052
-# 用法: dv/scripts/run_npu_cov.sh <nano|x1|pro|all> [seeds=4] [count=200]
+# 用法: dv/scripts/run_npu_cov.sh <npu0|npu1|npu4|all> [seeds=4] [count=200]
 # 選項 (環境變數, 供長時間的組態 (Max) 續跑或分割到多個 CI job):
 #   RESUME=1   保留建置目錄: 原始碼雜湊與上次相同的 TB 不重建, 已 PASS 且有 coverage 檔的執行不重跑
 #   ONLY=<re>  只執行名稱符合 regex 的執行 (mma_s1 / cu_rand2 / core_s3 / perf_k64 / long ...)
@@ -13,9 +13,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 . dv/scripts/npu_cfg.sh
-CFG=${1:-x1}; NS=${2:-4}; NT=${3:-200}
+CFG=${1:-npu1}; NS=${2:-4}; NT=${3:-200}
 if [ "$CFG" = all ]; then
-  rc=0; for c in nano x1 pro; do bash "$0" $c "$NS" "$NT" || rc=1; done; exit $rc
+  rc=0; for c in npu0 npu1 npu4; do bash "$0" $c "$NS" "$NT" || rc=1; done; exit $rc
 fi
 npu_cfg "$CFG"
 B=build/npu_cov_$CFG; [ "${RESUME:-0}${REPORT_ONLY:-0}" = 00 ] && rm -rf "$B"; mkdir -p "$B"

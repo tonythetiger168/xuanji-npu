@@ -1,15 +1,15 @@
 #!/bin/bash
 # NPU Subsystem 檢查器的 mutation 測試 (每個產品組態): 每個 mutant 在 orca_npu_ss / npu_dma 植入一個錯誤,
 # npu_ss_tb (參考模型比對 + SVA) 必須抓到 (killed)。npu_core 子樹的 mutant 見 run_npu_mutation.sh。
-# 用法: dv/scripts/run_npu_ss_mutation.sh <nano|x1|pro|x1mp|all> [batches=20]   (ONLY=<regex>: 只跑名稱相符的 mutant)
+# 用法: dv/scripts/run_npu_ss_mutation.sh <npu0|npu1|npu4|npu1mp|all> [batches=20]   (ONLY=<regex>: 只跑名稱相符的 mutant)
 #   SHARD=i/n: 只跑第 i 片 (0 <= i < n; 依出現順序第 k 個 mutant 屬於第 (k mod n) 片)。CI 以組態 × 分片的 matrix 執行,
 #   每片的 mutant 都必須被抓到 (分片聯集 = 全部 mutant)。
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 . dv/scripts/npu_cfg.sh
-CFG=${1:-x1}; NBT=${2:-20}
+CFG=${1:-npu1}; NBT=${2:-20}
 if [ "$CFG" = all ]; then
-  rc=0; for c in nano x1 pro x1mp; do bash "$0" $c "$NBT" || rc=1; done; exit $rc
+  rc=0; for c in npu0 npu1 npu4 npu1mp; do bash "$0" $c "$NBT" || rc=1; done; exit $rc
 fi
 npu_cfg "$CFG" || exit 1
 SH_I=0; SH_N=1
@@ -84,7 +84,7 @@ mut mc_cv_clr    $MC "else if (c_pop && c_sel[i]) cv[i] <= 1'b0;" "else if (c_po
 [ "$NXP" = 1 ] && mut rr_gnt_all   $RR "assign gnt     = m_gnt ? sel : '0;" "assign gnt     = m_gnt ? req : '0;"                           # grant 給所有請求者
 mut st_dir       $TILE ".cmd_st(head.op == NPU_OP_DMA_ST)" ".cmd_st(head.op[0])"                                       # 方向解碼錯
 mut nop_id       $TILE "if (g_nop) begin nop_cv <= 1'b1; nop_id <= head.id; end" "if (g_nop) begin nop_cv <= 1'b1; end"  # NOP 完成 id 錯
-# ---- 外部埠加寬 (v6.3.17, NXP = NDC; x1mp 組態): 每個通道一組 L2 / 外部埠 ----
+# ---- 外部埠加寬 (v6.3.17, NXP = NDC; npu1mp 組態): 每個通道一組 L2 / 外部埠 ----
 if [ "$NXP" -gt 1 ]; then
 mut mp_rv_rot    $MC "assign c_mrd_rv = m_rd_rvalid;" "assign c_mrd_rv = {m_rd_rvalid[0], m_rd_rvalid[NP-1:1]};"          # 外部讀回應送到別的通道
 mut mp_rdata     $MC "assign c_mrd_data = m_rd_rdata;" "assign c_mrd_data = {NP{m_rd_rdata[0]}};"                           # 外部讀資料都取埠 0
