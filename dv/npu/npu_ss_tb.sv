@@ -1113,6 +1113,35 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     n_cmds += prog.size();
   endtask
 
+  // directed: 保留 op 7 (當 NOP) 的等待 / 不等待 (cg_disp.x_op_wt 的 rsvd × wt 兩個 bin 不靠隨機命中)。
+  //   先送長延遲的 DMA_LD (在途), 再送 op 7 wt=0、op 7 wt=1、op 7 wt=0:
+  //   wt=1 的 op 7 必須在 DMA_LD 與前一個 op 7 之後完成; 參考模型把 op 7 當 NOP, check_state 確認 L2 / 外部記憶體無副作用。
+  //   在所有隨機 batch 之後執行, 不改變既有 seed 的隨機序列。
+  task automatic rsvd_op();
+    npu_tile_cmd_t c;
+    n_batch++;
+    p_cmd = 100; p_cpl = 100; p_rgnt = 100; p_wgnt = 100; p_rv = 100; fix_lat = 2 * OUT; test_en = 0;
+    prog.delete(); prog_pos.delete(); cpl_pos.delete(); pidx = 0; ncpl = 0;
+    c = '0; c.id = 8'd240; c.op = NPU_OP_DMA_LD; c.k = 16'd48; c.a = 26'd160; c.ext = $urandom();
+    prog_pos[240] = prog.size(); prog.push_back(c); ref_exec(c);
+    for (int t = 1; t < 4; t++) begin
+      c = '0; c.id = 8'(240 + t); c.op = npu_op_e'(7); c.wt = (t == 2);
+      c.a = 26'($urandom()); c.b = 26'($urandom()); c.c = 26'($urandom()); c.k = 16'($urandom()); c.ext = $urandom();
+      prog_pos[240 + t] = prog.size(); prog.push_back(c); ref_exec(c);
+    end
+    in_batch = 1;
+    while (ncpl != prog.size()) @(posedge clk);
+    in_batch = 0;
+    for (int w = 0; busy && w < 1000; w++) @(posedge clk);
+    check_state();
+    if (cpl_pos[242] < cpl_pos[240] || cpl_pos[242] < cpl_pos[241]) begin
+      $display("ERROR: rsvd_op: op 7 wt=1 completed before earlier commands (cpl %0d %0d %0d)", cpl_pos[240], cpl_pos[241], cpl_pos[242]);
+      n_err++;
+    end
+    fix_lat = -1;
+    n_cmds += prog.size();
+  endtask
+
   task automatic rr_lock();
     npu_tile_cmd_t c;
     int kq [$];                            // 每個命令: > 0 = DMA_LD 的 k, 0 = NOP
@@ -1340,6 +1369,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       foreach (pl[i]) fill_all(pl[i]);
     end else batch((b % 5 == 0) ? 1 + ur(0, 3) : ur(nc / 2, nc), b == 1 && !$test$plusargs("no_big"));
     vec_k0();
+    rsvd_op();
     $display("NPUSS: N=%0d NCU=%0d NB=%0d seed=%0d batches=%0d cmds=%0d (KV %0d MOE %0d) resets=%0d errors=%0d",
              N, NCU, NB, seed, n_batch, n_cmds, n_kv, n_moe, n_rst, n_err);
     if (n_err == 0) $display("TB PASS"); else $display("TB FAIL");
