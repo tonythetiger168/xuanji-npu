@@ -36,10 +36,10 @@
 //   L2 = l2 + i2·ls2 + i1·ls1 + i0 (解碼時 i0 × 2 + 半)。ls1 = 0: 列接續 (n0 個 line, 解碼 2·n0); ls2 = 0: 面接續 (n1 × 列距)。
 //   cmd_n = 總 line 數 n0·n1·n2 (orca_npu_ss 計算, <= 65535)。兩端各自以 (列內位置, 列, 面起點) 計數器前進:
 //   外部端在外部的握手 (LD 讀 grant / ST 寫 grant), L2 端在 L2 的握手 (LD 寫完一個外部 line / ST 讀 grant)。
-//   轉置 (tr = 1, TN > 0, 元素 1 byte, 不解碼): 每 TN 列一組, 組內 j (0..n0-1) 在外、列 r 在內; 外部第 (g, j, r) 個 line
+//   轉置 (tr = 1, TN > 0, 元素 E = 1 / 2 / 4 byte (cmd_xd.tes), 不解碼; 一個 line 有 M = 64 / E 個元素): 每 TN 列一組, 組內 j (0..n0-1) 在外、列 r 在內; 外部第 (g, j, r) 個 line
 //   = ext + (g·TN + r)·es1 + j。L2 端連續 (k 優先: 每組每個 j 佔 TN 個 line)。LD: 收 TN 個外部 line (列優先) 到 tbuf
-//   後寫出 TN 個 L2 line, 第 l 個 line 的 byte b = 元素 (r = e % TN, c = e / TN) (e = l·64 + b), 即 tbuf[r] 的 byte c;
-//   ST 反向: 收 TN 個 L2 line 後寫出 TN 個外部 line, 第 r 個 line 的 byte c = L2 的 byte c·TN + r。收集與寫出不重疊
+//   後寫出 TN 個 L2 line, 第 l 個 line 的元素 b = 元素 (r = e % TN, c = e / TN) (e = l·M + b), 即 tbuf[r] 的元素 c;
+//   ST 反向: 收 TN 個 L2 line 後寫出 TN 個外部 line, 第 r 個 line 的元素 c = L2 (k 優先) 的元素 c·TN + r。收集與寫出不重疊
 //   (單一緩衝, 吞吐量約 0.5 line/拍)。n1 須為 TN 的倍數 (orca_npu_ss 檢查)。
 module npu_dma
   import npu_pkg::*;
@@ -130,6 +130,7 @@ module npu_dma
   logic          hp, hp_l;                // host 讀埠: 上一拍有請求未 grant / 當時選的是位址表讀取 (請求保持)
   // XDMA (v6.3.18)
   logic          x, tr;                   // XDMA / 轉置
+  logic [1:0]    tes;                     // 轉置元素大小 log2(byte)
   logic [15:0]   n0m1, n1m1;              // n0 − 1 / n1 − 1
   logic [31:0]   es1, es2;
   logic [25:0]   ls1, ls2;
@@ -206,7 +207,7 @@ module npu_dma
       n <= '0; iss <= '0; wr <= '0; cols <= '0; col <= '0; stride <= '0; erow <= '0;
       f_rd <= '0; f_wr <= '0; f_cnt <= '0;
       list <= '0; nl <= '0; lf <= '0; lb <= '0; lbv <= '0; lh <= 1'b0; ent <= '0; hp <= 1'b0; hp_l <= 1'b0;
-      x <= 1'b0; tr <= 1'b0; n0m1 <= '0; n1m1 <= '0; es1 <= '0; es2 <= '0; ls1 <= '0; ls2 <= '0;
+      x <= 1'b0; tr <= 1'b0; tes <= '0; n0m1 <= '0; n1m1 <= '0; es1 <= '0; es2 <= '0; ls1 <= '0; ls2 <= '0;
       xc <= '0; xr <= '0; xrow <= '0; xpl <= '0; lc <= '0; lr <= '0; lrow <= '0; lpl <= '0;
     end else begin
       hp <= h_rd_req && !h_rd_gnt; hp_l <= sel_l;
@@ -222,7 +223,7 @@ module npu_dma
         fmt <= cmd_fmt; dec <= !cmd_st && (cmd_fmt != 2'd0); half <= 1'b0; ind <= cmd_ind;
         cols <= cmd_cols; stride <= cmd_stride; col <= '0; erow <= cmd_ext;
         list <= cmd_list; nl <= cmd_ind ? LW'((32'(cmd_n) + EPL - 1) / EPL) : '0; lf <= '0; lbv <= '0; lh <= 1'b0; ent <= '0;
-        x <= cmd_xd.x; tr <= cmd_xd.x && cmd_xd.tr && (TN > 0);
+        x <= cmd_xd.x; tr <= cmd_xd.x && cmd_xd.tr && (TN > 0); tes <= cmd_xd.tes;
         n0m1 <= (cmd_cols == '0) ? '0 : cmd_cols - 1'b1; n1m1 <= (cmd_xd.n1 == '0) ? '0 : cmd_xd.n1 - 1'b1;
         es1 <= cmd_xd.es1; es2 <= cmd_xd.es2; ls1 <= cmd_xd.ls1; ls2 <= cmd_xd.ls2;
         xc <= '0; xr <= '0; xrow <= cmd_ext; xpl <= cmd_ext; lc <= '0; lr <= '0; lrow <= cmd_l2; lpl <= cmd_l2;
@@ -289,16 +290,26 @@ module npu_dma
     logic [TN-1:0][DW-1:0] tbuf;          // 收集的 TN 個 line (只在 t_pop 寫入)
     logic [TW:0]   t_cnt;                 // 已收集數 (TN = 滿, 寫出中)
     logic [TW-1:0] t_out;                 // 寫出中的 line
-    logic [TN-1:0][DW-1:0] p_ld, p_st;    // 轉置後的 TN 個 line (LD: k 優先; ST: 列優先)
+    // 轉置後的 TN 個 line (LD: k 優先; ST: 列優先), 元素 1 / 2 / 4 byte 各一組 (M = 64 / E 個元素)
+    logic [TN-1:0][DW-1:0] p_ld1, p_st1, p_ld2, p_st2, p_ld4, p_st4;
     for (genvar l = 0; l < TN; l++) begin : g_l
-      for (genvar b = 0; b < 64; b++) begin : g_b
-        assign p_ld[l][b * 8 +: 8] = tbuf[(l * 64 + b) % TN][((l * 64 + b) / TN) * 8 +: 8];
-        assign p_st[l][b * 8 +: 8] = tbuf[(b * TN + l) / 64][((b * TN + l) % 64) * 8 +: 8];
+      for (genvar b = 0; b < 64; b++) begin : g_b1
+        assign p_ld1[l][b * 8 +: 8] = tbuf[(l * 64 + b) % TN][((l * 64 + b) / TN) * 8 +: 8];
+        assign p_st1[l][b * 8 +: 8] = tbuf[(b * TN + l) / 64][((b * TN + l) % 64) * 8 +: 8];
+      end
+      for (genvar b = 0; b < 32; b++) begin : g_b2
+        assign p_ld2[l][b * 16 +: 16] = tbuf[(l * 32 + b) % TN][((l * 32 + b) / TN) * 16 +: 16];
+        assign p_st2[l][b * 16 +: 16] = tbuf[(b * TN + l) / 32][((b * TN + l) % 32) * 16 +: 16];
+      end
+      for (genvar b = 0; b < 16; b++) begin : g_b4
+        assign p_ld4[l][b * 32 +: 32] = tbuf[(l * 16 + b) % TN][((l * 16 + b) / TN) * 32 +: 32];
+        assign p_st4[l][b * 32 +: 32] = tbuf[(b * TN + l) / 16][((b * TN + l) % 16) * 32 +: 32];
       end
     end
     assign t_full = (t_cnt == (TW+1)'(TN));
     assign t_pop  = act && tr && f_nempty && !t_full;
-    assign t_dat  = st ? p_st[t_out] : p_ld[t_out];
+    assign t_dat  = (tes == 2'd2) ? (st ? p_st4[t_out] : p_ld4[t_out]) :
+                    (tes == 2'd1) ? (st ? p_st2[t_out] : p_ld2[t_out]) : (st ? p_st1[t_out] : p_ld1[t_out]);
     always_ff @(posedge clk or negedge rst_n)
       if (!rst_n) begin t_cnt <= '0; t_out <= '0; end
       else if (cmd_valid && cmd_ready) begin t_cnt <= '0; t_out <= '0; end

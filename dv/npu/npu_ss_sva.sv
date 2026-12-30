@@ -16,10 +16,21 @@ module npu_ss_dma_sva #(parameter int OUT = 8) (
   input logic h_rd_req, h_rd_gnt, h_wr_req, h_wr_gnt, m_rd_req, m_rd_gnt, m_rd_rvalid, m_wr_req, m_wr_gnt,
   input logic [25:0] h_rd_line, h_wr_line,
   input logic [31:0] m_rd_addr, m_wr_addr,
-  input logic [511:0] h_wr_data, m_wr_data
+  input logic [511:0] h_wr_data, m_wr_data,
+  input logic tr, t_wf,
+  input logic [1:0] tes
 );
   default clocking cb @(posedge clk); endclocking
   default disable iff (!rst_n);
+
+  // 轉置 (元素 1 / 2 / 4 byte): 不解碼、元素大小只有 0..2; 每種大小與方向都寫出過
+  a_tr_nodec:   assert property (act && tr |-> !dec && tes != 2'd3);
+  c_tr_e1_ld:   cover property (t_wf && tes == 2'd0 && !st);
+  c_tr_e1_st:   cover property (t_wf && tes == 2'd0 && st);
+  c_tr_e2_ld:   cover property (t_wf && tes == 2'd1 && !st);
+  c_tr_e2_st:   cover property (t_wf && tes == 2'd1 && st);
+  c_tr_e4_ld:   cover property (t_wf && tes == 2'd2 && !st);
+  c_tr_e4_st:   cover property (t_wf && tes == 2'd2 && st);
 
   // 帳: wr <= iss <= n, 在途 <= OUT, FIFO 內容 <= 在途
   a_cnt_order:  assert property (!act || (wr <= iss && iss <= n));
@@ -124,7 +135,7 @@ bind npu_dma npu_ss_dma_sva #(.OUT(OUT)) u_dma_sva (
   .m_rd_req(m_rd_req), .m_rd_gnt(m_rd_gnt), .m_rd_rvalid(m_rd_rvalid),
   .m_wr_req(m_wr_req), .m_wr_gnt(m_wr_gnt),
   .h_rd_line(h_rd_line), .h_wr_line(h_wr_line), .m_rd_addr(m_rd_addr), .m_wr_addr(m_wr_addr),
-  .h_wr_data(h_wr_data), .m_wr_data(m_wr_data));
+  .h_wr_data(h_wr_data), .m_wr_data(m_wr_data), .tr(tr), .t_wf(t_wf), .tes(tes));
 
 module npu_ss_sva #(parameter int QD = 8, parameter int NCU = 4, parameter int NDC = 2) (
   input logic clk, rst_n, test_en,

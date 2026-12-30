@@ -135,6 +135,7 @@ package npu_pkg;
   typedef struct packed {
     logic        x;         // 1: XDMA (3D 位址; cmd_cols = n0)
     logic        tr;        // 1: 轉置 (N × 64 B 區塊; 見 npu_dma)
+    logic [1:0]  tes;       // 轉置的元素大小 log2(byte): 0 = 1 B, 1 = 2 B (BF16 / FP16), 2 = 4 B (FP32 / INT32)
     logic [15:0] n1;        // 每面的列數 (0 = 1)
     logic [31:0] es1, es2;  // 外部列距 / 面距 (line)
     logic [25:0] ls1, ls2;  // L2 列距 / 面距 (line; 0 = 接續)
