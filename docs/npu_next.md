@@ -1,6 +1,6 @@
 # NPU v6.3.18: scratchpad、卷積、3D / 轉置 DMA 規格與驗證計畫
 
-狀態: 規格 + RTL 進行中 (2026-12-30)。做在現有的 v6.3 世代 (X1 系列: Nano / X1 / Pro / Max), 不另開新世代。來源: minisim 專案對照 Arm Ethos-U85、Gemmini、Hailo 的需求清單第 1–3 項。
+狀態: 規格 + RTL 進行中 (2026-12-30)。做在現有的 v6.3 世代 (產品組態 NPU-0 … NPU-2000, `dv/scripts/npu_cfg.sh`), 不另開新世代。來源: minisim 專案對照 Arm Ethos-U85、Gemmini、Hailo 的需求清單第 1–3 項。
 本版只做三項; 2:4 稀疏、權重 / 特徵圖壓縮、INT16 啟動值、argmax / resize / gather 擴充、訓練 (N1–N7) 與編譯器另案。
 
 三項共用同一組介面, 先定介面再定各項:
@@ -69,7 +69,7 @@ L2 端有列距是為了**卷積的補零**: 把特徵圖載入已清零的較�
 ## 2. CU scratchpad 與多 tile GEMM
 
 **問題**: 一個 M × K × Nc 的矩陣乘法切成 N × N 輸出 tile, 每個 GEMM 命令都重讀 A (N × K) 與 B (K × N)。同一列 tile 的 A 被讀
-Nc / N 次。L2 讀取頻寬是 X1-Max (N = 32, 24 CU, 32 bank) 的瓶頸, 也是 L2 功耗大宗。
+Nc / N 次。L2 讀取頻寬是 N = 32 組態 (NPU-16 以上, 32 bank) 的瓶頸, 也是 L2 功耗大宗。
 
 **設計**: 每個 CU 一塊私有 scratchpad (SPM), `SPM_L` 個 64 B line, 單埠 (每拍一讀或一寫)。XGEMM 設 spm = 1 時:
 
@@ -83,10 +83,10 @@ Nc / N 次。L2 讀取頻寬是 X1-Max (N = 32, 24 CU, 32 bank) 的瓶頸, 也�
 
 | 組態 | SPL | SPM_L (預設) | SPM 容量 / CU | SPM 可放的 K 上限 |
 |---|---|---|---|---|
-| X1-Nano (N=4) | 16 | 128 | 8 KiB | 2048 |
-| X1 (N=8) | 8 | 256 | 16 KiB | 2048 |
-| X1-Pro (N=16) | 4 | 512 | 32 KiB | 2048 |
-| X1-Max (N=32) | 2 | 1024 | 64 KiB | 2048 |
+| NPU-0 (N=4) | 16 | 128 | 8 KiB | 2048 |
+| NPU-1 (N=8) | 8 | 256 | 16 KiB | 2048 |
+| NPU-4 / 8 / 12 (N=16) | 4 | 512 | 32 KiB | 2048 |
+| NPU-16 以上 (N=32) | 2 | 1024 | 64 KiB | 2048 |
 
 K 上限取 2048: transformer 的 hidden size (0.5B–3B 模型 896–2048) 與 CNN 的 Cin·Kh·Kw (3×3×256 = 2304 接近) 多數一次放得下;
 更長的 K 由軟體以 acc 切塊。
@@ -148,8 +148,8 @@ A (或 B) 運算元。實作上以 N × 64 B 的區塊為單位: 讀列 0..N−1
 n1 須為 N 的倍數, 每 N 列一組, 組 g 的 L2 起點 = l2 + g·ls2' (ls2' = n0·N, 或以 ls1 指定)。
 ST 轉置是反方向 (k 優先的 L2 → 列優先的外部)。
 
-- 緩衝 (v1): 一個 N × 64 B 區塊, 收齊 N 個 line 後轉置送出, 送完才收下一組, 約每 2 拍 1 line。X1 (N = 8) 每通道 512 B,
-  X1-Max (N = 32) 每通道 2 KiB。乒乓 (每拍 1 line) 留到量測顯示轉置是瓶頸再做。
+- 緩衝 (v1): 一個 N × 64 B 區塊, 收齊 N 個 line 後轉置送出, 送完才收下一組, 約每 2 拍 1 line。N = 8 每通道 512 B,
+  N = 32 每通道 2 KiB。乒乓 (每拍 1 line) 留到量測顯示轉置是瓶頸再做。
 - 限制: tr = 1 時 fmt 須為 0、n2 須為 1、n1 須為 N 的倍數, 否則命令當 NOP。
 - 讀取順序: 一組內 j 在外、列 r 在內 (外部位址 ext + r·es1 + j), 外部讀回應依序, 所以不需要重排緩衝。
 - 解碼 (fmt) 與轉置不同時使用 (v1); 間接 (gather) 與轉置不同時使用: gather 先到 L2, 再用 L2 → 外部 → L2 的轉置, 或日後加
@@ -169,7 +169,7 @@ subsystem CRV: 隨機 N 的倍數列數、n0、es1、LD 後以一般 GEMM 驗證
 | 4 | 3D DMA (外部 / L2 列距、面距) | `npu_dma`, XDMA |
 | 5 | 轉置 DMA | `npu_dma` |
 | 6 | 卷積視窗 B 來源 | `npu_gemm_cu` |
-| 7 | 效能量測: spm 前後 L2 讀取次數、X1-Max 小 K 利用率; 卷積 3×3 的利用率 | TB +perf |
+| 7 | 效能量測: spm 前後 L2 讀取次數、N = 32 小 K 利用率; 卷積 3×3 的利用率 | TB +perf |
 
 每一步走既有的驗證標準 (參考模型 + CRV + SVA + coverage 100% + mutation 全殺 + 形式), 各自一個 PR。
 
@@ -178,8 +178,8 @@ subsystem CRV: 隨機 N 的倍數列數、n0、es1、LD 後以一般 GEMM 驗證
 工具只用開源: Verilator 5.052 (模擬 + coverage)、SVA (bind 檔)、Yosys / SymbiYosys (形式)、YoWASP Yosys (coverage 豁免的不可達證明)。
 完成標準與既有 NPU 相同, 每項都要達到:
 
-- **coverage 100%**: line / branch / expression / toggle / FSM / SVA cover / covergroup, 在 Nano / X1 / Pro 三個組態各自收斂
-  (`dv/scripts/run_npu_cov.sh`、`run_npu_ss_cov.sh`); Max 只跑 smoke (記憶體不夠跑 coverage, 既有決定)。豁免要寫理由, 能證就附
+- **coverage 100%**: line / branch / expression / toggle / FSM / SVA cover / covergroup, 在 NPU-0 / NPU-1 / NPU-4 三個組態各自收斂
+  (`dv/scripts/run_npu_cov.sh`、`run_npu_ss_cov.sh`); N = 32 的大組態只跑 smoke (記憶體不夠跑 coverage, 既有決定)。豁免要寫理由, 能證就附
   `dv/formal_cov/*.prove`。
 - **mutation 全殺**: 每個新行為至少一個 mutant (`run_npu_mutation.sh`、`run_npu_ss_mutation.sh`)。
 - **形式**: 既有的 `formal/` 證明繼續通過; 替身 (stub) 的契約跟著新埠更新。
@@ -219,12 +219,12 @@ subsystem CRV: 隨機 N 的倍數列數、n0、es1、LD 後以一般 GEMM 驗證
 
 ### 6.4 效能量測
 
-`npu_core_tb +perf`: spm 前後每個 tile 的 L2 讀取次數 (預期約減半)、X1-Max 小 K 的陣列利用率; 卷積 3×3 / 7×7、S = 1 / 2 的利用率
+`npu_core_tb +perf`: spm 前後每個 tile 的 L2 讀取次數 (預期約減半)、N = 32 小 K 的陣列利用率; 卷積 3×3 / 7×7、S = 1 / 2 的利用率
 (視窗讀取 vs 一般 B)。結果寫進 `docs/npu.md` 的效能表。
 
 ### 6.5 編譯器輸出 testbench (RTL 測過之後)
 
-目標: 用編譯器 (`編譯器 repo`) 的真實輸出驗證 v6.3 X1 系列。
+目標: 用編譯器 (`編譯器 repo`) 的真實輸出驗證 v6.3 世代。
 
 - TB 把編譯器產生的 NPU 命令流與量化權重 / 輸入載入記憶體模型, 由 host (APB) 啟動 NPU 子系統, 跑完整個模型或一層。
 - 編譯器的功能模型產生逐筆的期望值 (每個命令完成時的輸出區), TB 在每個命令完成時比對 RTL 的記憶體內容, 全部一致才 PASS;
