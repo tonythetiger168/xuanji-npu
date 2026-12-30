@@ -144,6 +144,7 @@ mut cu_cv_trunc   $CU "g_left <= (kf_left < 16'(kw_r)) ? 3'(kf_left) : kw_r;" "g
 mut cu_cv_tx      $CU "tb + (s2_r ? 32'(2 * N) : 32'(N));" "tb + 32'(N);"                                        # 同列下一個 tile 的起點不乘 S
 mut cu_mx_nosc2   $CU "W_DONE: if (take) wst <= w_st0;" "W_DONE: if (take) wst <= W_OUT;"       # 連續命令時不讀比例 (用上一個的)
 mut cu_mx_scgnt   $CU "W_SC: if (w_gnt) begin" "W_SC: if (rd_gnt[0]) begin"                                     # 把取線器的 grant 當成比例讀取
+mut cu_of_sognt   $CU "W_SO: if (w_gnt) begin" "W_SO: if (rd_gnt[0]) begin"                                     # 把取線器的 grant 當成讀 FP8 輸出比例
 mut cu_mx_line    $CU "w_line = (wst == W_SC) ? s_w : (wst == W_SO) ? os_w : c_ptr;" "w_line = (wst == W_SO) ? os_w : c_ptr;"   # 比例 line 位址錯
 mut cu_mx_sb      $CU "sc_b[i] <= rd_data[0][256 + 8 * i +: 8];" "sc_b[i] <= rd_data[0][8 * i +: 8];"           # sb 取錯 byte
 mut cu_mx_ij      $CU "sc_a[RW'({w_ln, 4'(e)} >> RW)], eb = sc_b[RW'({w_ln, 4'(e)})];" "sc_a[RW'({w_ln, 4'(e)})], eb = sc_b[RW'({w_ln, 4'(e)} >> RW)];"  # 列 / 欄比例對調

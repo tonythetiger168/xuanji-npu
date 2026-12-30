@@ -67,10 +67,23 @@ module npu_gemm_cu_tb #(parameter int N = 8);
   int gnt_pct = 100;                           // 每拍給 grant 的機率 (%)
   logic [RP-1:0] rg;                           // 每個讀取埠各自隨機 grant
   logic wg;
+  // 定向段 (dir_lk, 命令 2 .. 2+DIRN-1): 埠 0 先不給取線器 grant, 等寫回器進入讀取狀態 (W_RD / W_SC / W_SO) 且 lk_f
+  // (取線器的請求先佔埠 0) 時才給: 這拍的 rd_gnt[0] 屬於取線器, 寫回器必須留在原狀態 (a_w_rd_gnt)。最多扣 300 拍。
+  localparam int DIRN = 24;
+  bit dir_lk = 1'b0;
+  int dmode = -1;                              // 定向段命令種類: 0 = MX (W_SC), 1 = 累加 (W_RD), 2 = FP8 輸出 (W_SO, N >= 8)
+  int unsigned d_hold = 0, n_lkg[8] = '{default: 0};
+  wire w_rds = (dut.wst == 3'd4) || (dut.wst == 3'd5) || (dut.wst == 3'd6);   // W_RD / W_SC / W_SO
   always @(negedge clk) begin
     for (int p = 0; p < RP; p++) rg[p] = ($urandom_range(99, 0) < gnt_pct);
     wg = ($urandom_range(99, 0) < gnt_pct);
+    if (dir_lk) begin
+      if (dut.lk_f && w_rds) begin rg[0] = 1'b1; d_hold = 0; end
+      else if (dut.f_rq0 && !w_rds && (dut.pend || dut.wst == 3'd1) && d_hold < 300) begin rg[0] = 1'b0; d_hold++; end   // 寫回器即將進入讀取狀態: 有等待的 tile 或正在收集輸出 (W_OUT)
+      else begin rg[0] = 1'b1; d_hold = 0; end
+    end
   end
+  always @(posedge clk) if (rst_n && dir_lk && dut.lk_f && w_rds && rd_gnt[0]) n_lkg[dut.wst]++;
   assign rd_gnt  = rd_req & rg;
   assign wr_gnt  = wr_req && wg;
   for (genvar p = 0; p < RP; p++) begin : g_rd
@@ -206,6 +219,9 @@ module npu_gemm_cu_tb #(parameter int N = 8);
     if (cur.fp && k > KO) fmode = 0;                                  // 長命令: 有限值 (少 NaN / inf)
     cur.of_drv = (ur(0, 2) == 0) ? ur(1, 3) : 0; cur.of = (N >= 8) ? cur.of_drv : 0; cur.ot = 1'($urandom());
     cur.acc_drv = cur.acc; if (cur.of != 0) cur.acc = 0;                // 輸出格式 ≠ 0: CU 忽略累加
+    if (dmode >= 0) begin                                             // 定向段: 指定命令種類
+      cur.mx = (dmode == 0); cur.acc = (dmode == 1); cur.of_drv = (dmode == 2) ? 2 : 0; cur.of = (N >= 8) ? cur.of_drv : 0; cur.acc_drv = cur.acc;
+    end
     cur.serial = serial; cur.whole = serial; cur.tag = 8'(t);
     for (int l = 0; l < al + 1; l++) begin mem[(cur.a[LW-1:0] + l) % LINES] = {16{$urandom()}}; mem[(cur.b[LW-1:0] + l) % LINES] = {16{$urandom()}}; end
     for (int tt = 0; tt < cur.nt; tt++) for (int l = 0; l < CL; l++) mem[(cur.c[LW-1:0] + tt * cur.cts + l) % LINES] = {16{$urandom()}};
@@ -425,15 +441,18 @@ module npu_gemm_cu_tb #(parameter int N = 8);
         bit serial;
         bit mt;
         k = pick_k(t);
+        dir_lk = (t >= 2 && t < 2 + DIRN);
+        dmode = !dir_lk ? -1 : (N < 8 && (t - 2) % 3 == 2) ? 0 : (t - 2) % 3;
         mt = (t >= 2) && (ur(0, 2) == 0);
         // 串行多 tile: K 含 scratchpad 容量邊界 (2048 / 2049) 與超過容量
         if (mt && ur(0, 2) == 0) case (ur(0, 3))
           0: k = SPM_L * (64 / N); 1: k = SPM_L * (64 / N) + 1; default: k = ur(SPM_L * (64 / N) - 64, 3000);
         endcase
         if (mt && k > 3000) mt = 0;
-        serial = (k > KO) || (ur(0, 9) == 0);          // 長命令或偶爾串行 (等前面全部完成)
+        if (dir_lk && k > KO) k = KO;                   // 定向段不串行: 長命令 (用整個記憶體) 縮短
+        serial = !dir_lk && ((k > KO) || (ur(0, 9) == 0));          // 長命令或偶爾串行 (等前面全部完成)
         if (!serial || q.size() == 0) begin
-          if (t >= 2 && ur(0, 4) == 0) make_conv(slot, t);
+          if (t >= 2 && !dir_lk && ur(0, 4) == 0) make_conv(slot, t);
           else make_cmd(k, k > KO, slot, t, mt);
           set_of();
           cur.serial = serial;
@@ -472,12 +491,12 @@ module npu_gemm_cu_tb #(parameter int N = 8);
       if (done && done_ready) begin check_done(); last_cyc = cyc; end
       if (cmd_valid && cmd_ready) begin
         if (q.size() != 0) n_ovl++;
-        q.push_back(cur); has = 0; gap = (ur(0, 3) == 0) ? ur(1, 4) : 0;
+        q.push_back(cur); has = 0; gap = (!dir_lk && ur(0, 3) == 0) ? ur(1, 4) : 0;
         if (q.size() == 3) n_three++;
       end
       @(posedge clk); #1; cyc++;
       // 偶爾在運算中途 reset: 丟棄在途命令
-      if (q.size() != 0 && !q[0].whole && ur(0, 1999) == 0) begin
+      if (q.size() != 0 && !q[0].whole && !dir_lk && ur(0, 1999) == 0) begin
         rst_n = 1'b0; cmd_valid = 1'b0; repeat (ur(1, 3)) @(posedge clk); #1 rst_n = 1'b1; n_rst++;
         if (!cmd_ready || busy || done) begin $display("ERROR: not idle after reset"); n_err++; end
         q.delete(); has = 0;
@@ -498,6 +517,10 @@ module npu_gemm_cu_tb #(parameter int N = 8);
       $display("ERROR: convolution cases not exercised"); n_err++;
     end
     if (n_ovl == 0 || n_three == 0) begin $display("ERROR: no overlap exercised"); n_err++; end
+    $display("GEMMCU: directed port-0 lock grants (fetcher grant while writer waits) W_RD/W_SC/W_SO %0d/%0d/%0d", n_lkg[4], n_lkg[5], n_lkg[6]);
+    if (ncmds >= 2 + DIRN && (n_lkg[4] == 0 || n_lkg[5] == 0 || (N >= 8 && n_lkg[6] == 0))) begin
+      $display("ERROR: directed lk_f sequence not hit"); n_err++;
+    end
     if (n_err == 0) $display("TB PASS"); else $display("TB FAIL");
     $finish;
   end

@@ -27,13 +27,31 @@ class V(Verilator):
     # (SVA a_fl_diag 失敗)。改由 gemm_cu_top.vlt 只公開頂層。
     def _build_command(self):
         from pathlib import Path
-        from cocotb_tools.runner import outdated
         exe = Path(self.build_dir) / self.hdl_toplevel
-        if os.environ.get('RESUME') == '1' and exe.exists() and not outdated(exe, [s.value for s in self._sources + self._verilog_sources]):
-            return []                                  # RESUME: 原始碼沒有比執行檔新就不重建 (runner 的 Verilator 一律重建)
+        man = Path(self.build_dir) / 'build.manifest'
+        cur = manifest(self)
+        # RESUME: 只有建置清單 (所有原始碼 / include 目錄內容的 sha256、Verilator 版本、建置參數) 完全相同才沿用執行檔
+        if os.environ.get('RESUME') == '1' and exe.exists() and man.exists() and man.read_text() == cur:
+            print('RESUME: build manifest unchanged, reusing', exe)
+            return []
+        if man.exists():
+            man.unlink()
         cmds = super()._build_command()
         cmds[0] = [a for a in cmds[0] if a != '--public-flat-rw']
+        self._man = (man, cur)
         return cmds
+
+
+def manifest(r):
+    import hashlib, subprocess
+    files = [str(getattr(s, 'value', s)) for s in r._sources + r._verilog_sources]
+    for d in r.includes:
+        files += sorted(glob.glob(str(d) + '/*.sv*'))
+    h = ['verilator ' + subprocess.run(['verilator', '--version'], capture_output=True, text=True).stdout.strip(),
+         'args ' + ' '.join(str(getattr(a, 'value', a)) for a in r._build_args), 'params ' + repr(sorted(r.parameters.items()))]
+    for f in sorted(set(files)):
+        h.append(hashlib.sha256(open(f, 'rb').read()).hexdigest() + '  ' + os.path.relpath(f))
+    return '\n'.join(h) + '\n'
 
 
 e = os.environ
@@ -43,26 +61,58 @@ r.build(sources=e['UVM_SRC'].split(), hdl_toplevel='gemm_cu_top', includes=['rtl
         parameters={'N': n}, build_dir=b + '/sim', waves=False, always=False,
         build_args=['--assert', '--coverage', '--coverage-max-width', '32768', '-Wno-fatal', '-Wno-lint', '-Wno-style',
                     '-j', e.get('JOBS', '4'), '--timing', '-CFLAGS', '-O1'])
+if getattr(r, '_man', None):
+    r._man[0].write_text(r._man[1])                    # 建置成功後才寫清單
 runs = [('s%d' % s, s, nc, []) for s in range(1, ns + 1)] + [('rand1', 51, nc // 2, ['+verilator+rand+reset+2', '+verilator+seed+1'])]
-bad = 0
+bad = npass = 0
+import time, xml.etree.ElementTree as ET
 for name, seed, cmds, pa in runs:
-    log = '%s/%s.log' % (b, name)
+    log, xmlf, cov = '%s/%s.log' % (b, name), '%s/%s.xml' % (b, name), '%s/cov_%s.dat' % (b, name)
+    for f in (log, xmlf, cov):                         # 不接受上一次留下的 log / XML / coverage
+        if os.path.exists(f):
+            os.remove(f)
+    t0 = time.time()
+    exc = ''
     try:
         r.test(test_module='test_gemm_cu', hdl_toplevel='gemm_cu_top', build_dir=b + '/sim', test_dir=b + '/sim',
-               plusargs=pa + ['+verilator+coverage+file+%s/cov_%s.dat' % (b, name)], results_xml='%s/%s.xml' % (b, name),
+               plusargs=pa + ['+verilator+coverage+file+' + cov], results_xml=xmlf,
                extra_env={'SEED': str(seed), 'CMDS': str(cmds), 'N': str(n)},
                log_file=log)
-    except SystemExit:
-        pass
+    except SystemExit as x:
+        exc = 'SystemExit %s' % x.code if x.code not in (None, 0) else ''
     except Exception as x:
-        print('runner exception', x)
+        exc = 'runner exception %r' % x
+    why = [exc] if exc else []
+    # 判定: 本次產生的 results XML 必須剛好 1 個 test (GemmTest), failures / errors / skipped 都是 0
+    try:
+        ts = ET.parse(xmlf).getroot().findall('.//testsuite')
+        tc = [c for t in ts for c in t.findall('testcase')]
+        cnt = {k: sum(int(t.get(k, 0)) for t in ts) for k in ('tests', 'failures', 'errors', 'skipped')}
+        if os.path.getmtime(xmlf) < t0:
+            why.append('stale XML')
+        if cnt['tests'] != 1 or [c.get('name') for c in tc] != ['GemmTest']:
+            why.append('expected 1 test GemmTest, got %d %s' % (cnt['tests'], [c.get('name') for c in tc]))
+        if cnt['failures'] or cnt['errors'] or cnt['skipped'] or any(c.find(k) is not None for c in tc for k in ('failure', 'error', 'skipped')):
+            why.append('XML failures %d errors %d skipped %d' % (cnt['failures'], cnt['errors'], cnt['skipped']))
+    except Exception as x:
+        why.append('no results XML (%s)' % x.__class__.__name__)
     t = open(log, errors='replace').read() if os.path.exists(log) else ''
-    ok = 'TB PASS' in t and 'Assertion failed' not in t and os.path.exists('%s/cov_%s.dat' % (b, name))
-    m = re.search(r'UVMGEMM:.*', t)
-    print(('PASS ' if ok else 'FAIL ') + name + '  ' + (m.group(0) if m else ''))
+    m = re.search(r'UVMGEMM: N=(\d+) seed=(\d+) .*errors=(\d+)', t)
+    if not m or (int(m.group(1)), int(m.group(2)), int(m.group(3))) != (n, seed, 0):
+        why.append('missing/incorrect UVMGEMM summary (N=%d seed=%d errors=0 expected)' % (n, seed))
+    if 'TB PASS' not in t or 'Assertion failed' in t:
+        why.append('no TB PASS or assertion failed')
+    if not os.path.exists(cov) or os.path.getmtime(cov) < t0:
+        why.append('no coverage file from this run')
+    ok = not why
+    npass += ok
+    print(('PASS ' if ok else 'FAIL ') + name + '  ' + (m.group(0) if m else '') + ('' if ok else '  [' + '; '.join(why) + ']'))
     if not ok:
         bad = 1
         print('\n'.join([l for l in t.splitlines() if re.search('MISMATCH|Assertion|ERROR|Error|Traceback', l)][:8]) or t[-1500:])
+print('UVM runs: %d expected, %d PASS' % (len(runs), npass))
+if npass != len(runs):
+    bad = 1
 sys.exit(bad)
 PYEOF
 # cocotb 以絕對路徑編譯: coverage 檔內的路徑改成相對於 repo (與 SV 測試平台的報告、waiver 一致)
