@@ -232,6 +232,19 @@ softmax 的誤差主要來自 x − max 的 FP32 捨入 (|x − max| 達 60 時 
 | NPU Subsystem (`npu_ss_tb`) | 隨機程式中 12% 為「DMA_LD 程式 + VEC」(程式: line 複製 / 填值 / 偶爾非法指令; 參考模型依序執行並計算預期的 vec_err 次數); 導向測試: 兩個 VEC 背靠背 (第二個等引擎忙碌、再等 VEC 完成槽), 4 個完成來源同時待回報 |
 | APB 整合 (`orca_npu_ss_apb_tb`) | 只經 APB: DMA_LD 程式 → VEC (LD / 非法 / ST) → DMA_ST 存回, 比對資料與 IRQ_STATUS.VEC_ERR 的設定 / W1C 清除 |
 
+### pyuvm (UVM) 環境 (`dv/uvm/vec/`, `dv/scripts/run_uvm_vec.sh`, v6.3.19)
+
+SV 測試平台之外, npu_vec / npu_vec_eng 另有 pyuvm 環境 (cocotb 2.1 + pyuvm 5.0 + Verilator)。刺激直接呼叫與 SV 測試平台共用的產生器
+(`gen_vec_vectors.make`、`vec_kernels.main(sink=...)`、`gen_eng_vectors.make`), 預測器是 `vec_ref.Vec` (逐指令即時預測, 有自己的記憶體副本);
+結構 / FSM / covergroup / SVA cover 只靠這套環境就要求 100%。
+
+| 元件 | 內容 |
+|---|---|
+| VecTest (頂層 `vec_top.sv`) | InsDriver (隨機空拍 / test_en; 剛發射完可連續發射; RESET / ERRCLR 項目)、L2Agent (每拍隨機 grant, 沒有 grant 時讀資料為垃圾)、VecScoreboard (fire 拍比對暫存器寫入 / L2 寫入 / 不存取, 下一拍比對 err)。程式: 4 個隨機 seed (seed 1 含 FP8 / FP4 / 16 bit 碼窮舉) + 16 個 kernel, kernel 再以 perf 模式 (grant 全給、無空拍) 跑一次; 換程式時 L2 內容兩邊一起換, 暫存器檔與 RNG 狀態跨程式保持 |
+| VecEngTest (頂層 `vec_eng_top.sv`) | 命令 driver (30% 在上一個命令的 done 拍就提出、命令間偶爾 reset)、done 監看 (只在命令執行中、每命令一次)、derr 與最後資料區比對; grant 機率 50 / 70 / 90 / 100% 與 perf |
+| 隨機上電 | 兩個頂層各 2 次 `+verilator+rand+reset+2` |
+| 注意 | 時脈在 SV 頂層產生, `.vlt` 只公開頂層 (cocotb 預設的 `--public-flat-rw` 會讓 ICG 衍生時脈與 clk 上的正反器競爭) |
+
 驗證整合時發現: (1) 預取請求在沒拿到 grant 時, 若下一拍 npu_vec 也要讀, 原本會撤回請求 (違反 L2 介面的保持規則) →
 加上 f_pend 鎖定; (2) npu_vec 的 SVA 以引擎的閘控時脈取樣時, 時脈關閉期間的 reset 造成 `a_err_stk` 誤報 → npu_vec 改用
 未閘控時脈; (3) 引擎 SVA 原本假設命令保持到接受, 但 orca_npu_ss 在 VEC 完成槽被佔用時會撤回 `g_vec` (合法) → 移除該假設;

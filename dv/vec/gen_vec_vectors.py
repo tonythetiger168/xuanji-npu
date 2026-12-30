@@ -180,10 +180,9 @@ def train_seq(r, mem0, mem, nxt):
     return p
 
 
-def main():
-    base = sys.argv[1]
-    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
-    n = int(sys.argv[3]) if len(sys.argv) > 3 else 4000
+def make(seed, n):
+    """受約束隨機程式: 回傳 (初始 L2 內容 dict line → 512 bit, 程式 [指令 / RESET / ERRCLR])。
+    (pyuvm 環境 dv/uvm/vec 也直接呼叫, 以 vec_ref.Vec 逐指令預測)"""
     r = random.Random(seed)
     lines = [r.getrandbits(26) for _ in range(12)] + [0, (1 << 26) - 1] + list(range(100, 118))
     mem0 = {ln: rnd_line(r) for ln in lines}
@@ -254,7 +253,15 @@ def main():
             for p in range(2):
                 prog.append(V.enc('LD', fn=1 + (k + p) % 2, vd=r.getrandbits(3), part=p, line=0x210000 + k))
                 prog.append(V.enc('LD', fn=1 + (k + p + 1) % 2, vd=r.getrandbits(3), part=p, line=0x210000 + k))
-    recs, _ = V.run(prog, mem)
+    return mem0, prog
+
+
+def main():
+    base = sys.argv[1]
+    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+    n = int(sys.argv[3]) if len(sys.argv) > 3 else 4000
+    mem0, prog = make(seed, n)
+    recs, _ = V.run(prog, dict(mem0))
     V.write_tb(base, mem0, recs)
     print('vec: %d instructions, %d lines' % (len(recs), len(mem0)))
 

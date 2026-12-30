@@ -4,18 +4,25 @@
 # dv/vec/vec_ref.py; coverage (line / branch / expr / toggle 套用 dv/vec/waivers.txt 後 100%, covergroup + SVA cover 100%)。
 #   rtl/fp 的 fp_add / fp_mul / sfu / fp_narrow / fp_widen 在 run_fp.sh 收斂, 這裡只統計新的元件。
 # 需求: Verilator >= 5.052, Python 3 + numpy
+# FSM coverage 以 pyslang 抽狀態機 (dv/scripts/gen_fsm_cov.py)。
 # 用法: dv/scripts/run_vec.sh [seeds=4] [n_ins=6000]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 NS=${1:-4}; NI=${2:-6000}
 B=build/vec_cov; rm -rf "$B"; mkdir -p "$B"
+# FSM coverage (state / arc): pyslang 抽出 npu_vec / npu_vec_eng 的狀態機, 產生 bind SVA cover (同 run_npu_cov.sh);
+# 目前兩者都沒有 case 式狀態機 (控制由計數器 / 旗標組成), 抽出 0 個時 FSM coverage 為空 (報告列出 0 個)
+python3 dv/scripts/gen_fsm_cov.py -I rtl/common rtl/common/npu_pkg.sv rtl/common/npu_vec_pkg.sv rtl/common/clock_gate.sv \
+  rtl/npu/npu_vec.sv rtl/npu/npu_vec_eng.sv --top npu_vec_eng --split -o "$B" --json "$B/fsm.json" > "$B/fsm.txt"
+FSMV=$(ls "$B"/fsm_npu_vec.sv 2>/dev/null || true); FSME="$FSMV $(ls "$B"/fsm_npu_vec_eng.sv 2>/dev/null || true)"
+echo "FSM: $(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(len(d), 'state machine(s)', ' '.join(d))" "$B/fsm.json")"
 FP="rtl/fp/fp_add.sv rtl/fp/fp_mul.sv rtl/fp/fp_narrow.sv rtl/fp/fp_widen.sv rtl/fp/sfu.sv rtl/fp/fp_max.sv rtl/fp/fp_small_dec.sv rtl/fp/fp_mx_scale.sv rtl/fp/fp_from_int.sv rtl/fp/fp_fma.sv rtl/fp/fp_small_enc.sv"
 verilator --binary --timing -j "${JOBS:-4}" --assert --coverage -Wno-fatal -Wno-lint -Wno-style -Irtl/common -Irtl/fp --Mdir "$B/obj" \
-  rtl/common/npu_pkg.sv rtl/common/clock_gate.sv $FP rtl/npu/npu_vec.sv dv/vec/npu_vec_sva.sv dv/vec/npu_vec_tb.sv \
+  rtl/common/npu_pkg.sv rtl/common/clock_gate.sv $FP rtl/npu/npu_vec.sv dv/vec/npu_vec_sva.sv dv/vec/npu_vec_tb.sv $FSMV \
   --top-module npu_vec_tb > "$B/build.log" 2>&1 || { tail -20 "$B/build.log"; echo "BUILD FAIL"; exit 1; }
 verilator --binary --timing -j "${JOBS:-4}" --assert --coverage -Wno-fatal -Wno-lint -Wno-style -Irtl/common -Irtl/fp --Mdir "$B/eobj" \
   rtl/common/npu_pkg.sv rtl/common/clock_gate.sv $FP rtl/npu/npu_vec.sv dv/vec/npu_vec_sva.sv rtl/npu/npu_vec_eng.sv \
-  dv/vec/npu_vec_eng_sva.sv dv/vec/npu_vec_eng_tb.sv --top-module npu_vec_eng_tb > "$B/build_eng.log" 2>&1 \
+  dv/vec/npu_vec_eng_sva.sv dv/vec/npu_vec_eng_tb.sv $FSME --top-module npu_vec_eng_tb > "$B/build_eng.log" 2>&1 \
   || { tail -20 "$B/build_eng.log"; echo "BUILD FAIL eng"; exit 1; }
 verilator --binary --timing -j "${JOBS:-4}" --assert --coverage -Wno-fatal -Wno-lint -Wno-style --Mdir "$B/fobj" \
   rtl/fp/fp_fma.sv rtl/fp/fp_small_enc.sv dv/vec/fma_tb.sv --top-module fma_tb > "$B/build_fma.log" 2>&1 \
@@ -56,8 +63,8 @@ done
 EXE=eobj/Vnpu_vec_eng_tb run eng_perf e1 +perf
 # 上電時未 reset 的儲存為隨機值
 for r in 1 2; do EXE=eobj/Vnpu_vec_eng_tb run eng_rand$r e$r +seed=$((r + 50)) +gnt_p=50 +verilator+rand+reset+2 +verilator+seed+$r; done
-echo "=== RTL structural coverage (line / branch / expr / toggle)"
-python3 dv/scripts/cov_report.py "$B"/cov_*.dat --by-module --rtl '^rtl/(npu/npu_vec(_eng)?|fp/(fp_max|fp_small_dec|fp_mx_scale|fp_from_int|fp_fma|fp_small_enc))\.sv' \
+echo "=== RTL structural coverage (line / branch / expr / toggle / fsm)"
+python3 dv/scripts/cov_report.py "$B"/cov_*.dat --by-module --rtl "^(rtl/(npu/npu_vec(_eng)?|fp/(fp_max|fp_small_dec|fp_mx_scale|fp_from_int|fp_fma|fp_small_enc))\.sv|$B/fsm_)" \
   --expect rtl/npu/npu_vec.sv --expect rtl/npu/npu_vec_eng.sv --expect rtl/fp/fp_max.sv --expect rtl/fp/fp_small_dec.sv --expect rtl/fp/fp_mx_scale.sv --expect rtl/fp/fp_from_int.sv \
   --expect rtl/fp/fp_fma.sv --expect rtl/fp/fp_small_enc.sv \
   --waivers dv/vec/waivers.txt --require 100 --list "${LIST:-40}" || fail=1

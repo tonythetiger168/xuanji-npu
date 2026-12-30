@@ -12,10 +12,8 @@ import gen_vec_vectors as G
 M26 = (1 << 26) - 1
 
 
-def main():
-    base = sys.argv[1]
-    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
-    nc = int(sys.argv[3]) if len(sys.argv) > 3 else 60
+def make(seed, nc):
+    """回傳 (初始 L2 內容 (含程式), 命令 [(程式 line, 指令數)], 各命令的程式, 資料 line 清單)。"""
     r = random.Random(seed)
     lines = [r.getrandbits(26) for _ in range(8)] + list(range(100, 116)) + [M26 - i for i in range(4)]
     mem0 = {ln: G.rnd_line(r) for ln in lines}
@@ -57,6 +55,14 @@ def main():
             mem0[(pl + i // 4) & M26] = sum(prog[i + j] << (128 * j) for j in range(min(4, n - i)))
         cmds.append((pl, n))
         progs.append(prog)
+    return mem0, cmds, progs, lines
+
+
+def main():
+    base = sys.argv[1]
+    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+    nc = int(sys.argv[3]) if len(sys.argv) > 3 else 60
+    mem0, cmds, progs, lines = make(seed, nc)
     mem = {k: v for k, v in mem0.items()}
     v = V.Vec()
     res = []

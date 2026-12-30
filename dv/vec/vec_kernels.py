@@ -202,9 +202,12 @@ def ce_grad(L, label):
     return p
 
 
-def main():
-    out = sys.argv[1]
-    D = int(sys.argv[2]) if len(sys.argv) > 2 else 1024
+def main(out=None, D=None, sink=None):
+    """out: 寫 TB 向量檔的目錄; sink (list): 改為收集 (名稱, 初始 L2, 程式) (pyuvm 環境用)。"""
+    if out is None:
+        out = sys.argv[1]
+        D = int(sys.argv[2]) if len(sys.argv) > 2 else 1024
+    D = D or 1024
     L = D // VL
     rng = np.random.default_rng(7)
     ok = True
@@ -215,7 +218,10 @@ def main():
         mem = dict(mem0)
         recs, v = V.run(prog, mem)
         assert v.err == 0
-        V.write_tb(os.path.join(out, 'k_' + name), mem0, recs)
+        if sink is not None:
+            sink.append((name, mem0, prog))
+        else:
+            V.write_tb(os.path.join(out, 'k_' + name), mem0, recs)
         err, lim, what = check(mem)
         good = err <= lim
         ok &= good
