@@ -21,6 +21,7 @@ def make(seed, nc):
     cmds, progs = [], []
     used = set(lines)
     first = True
+    p0 = None                                     # 最近的 ST 前半 (line, fn)
     for c in range(nc):
         n = r.choice([1, 2, 3, 4, 5, 7, 8, 9, r.randint(1, 60), r.randint(60, 200)])
         big = (c == nc // 2)                      # 一個很長的命令 (cmd_n 的高位元; 多半是 NOP)
@@ -31,6 +32,10 @@ def make(seed, nc):
             prog = [V.enc('SPLAT', vd=i, imm=G.rnd_word(r)) for i in range(V.NV)]
             n = max(n, V.NV)
             first = False
+        if p0 and not big and r.random() < 0.5:   # 上一個命令留下的前半: 新命令的後半不能用它 (err, 不寫 L2)
+            prog.append(V.enc('ST', fn=p0[1], vd=r.getrandbits(3), va=r.getrandbits(3), vb=r.getrandbits(3),
+                              part=1 | (r.getrandbits(2) << 1), imm=r.getrandbits(32), line=p0[0]))
+        p0 = None
         while len(prog) < n:
             if big and r.random() < 0.98:
                 prog.append(V.enc('NOP'))
@@ -40,10 +45,19 @@ def make(seed, nc):
                 prog.append(V.enc(op, fn=fn, vd=r.getrandbits(3)))   # 非法 (引擎 TB 不用 RNG: TB 隨機 reset 會清除其狀態)
                 continue
             op = r.choice(ops)
-            fn = {'LD': r.randint(0, 6), 'ST': r.randint(0, 1), 'SFU': r.randint(0, 5), 'TOPK': r.randint(0, 1)}.get(op, r.getrandbits(3))
+            fn = {'LD': r.randint(0, 6), 'ST': r.choice([0, 1, 0, 1, 3, 4, 5]), 'SFU': r.randint(0, 5),
+                  'TOPK': r.randint(0, 1)}.get(op, r.getrandbits(3))
             imm = G.rnd_word(r) if op == 'SPLAT' else r.choice([120, 126, 127, 128, 135, 255]) | (r.getrandbits(24) << 8)
+            part, ln = r.getrandbits(3), r.choice(lines)
+            if op == 'ST' and fn >= 3:            # 半個 line: 後半多半接同 line / fn 的前半 (合法), 其餘不合法
+                if part & 1:
+                    if p0 and r.random() < 0.75:
+                        ln, fn = p0
+                    p0 = None
+                else:
+                    p0 = (ln, fn)
             prog.append(V.enc(op, fn=fn, vd=r.getrandbits(3), va=r.getrandbits(3), vb=r.getrandbits(3),
-                              part=r.getrandbits(3), imm=imm, line=r.choice(lines)))
+                              part=part, imm=imm, line=ln))
         np_ = (n + 3) // 4
         while True:                                # 程式位置: 任意 26 bit (含跨越 0x3FFFFFF 回繞), 不與資料 / 其他程式重疊
             pl = r.choice([r.getrandbits(26), (M26 - r.randint(0, 3)) & M26, r.getrandbits(26) & ~0xFFFF])
@@ -68,6 +82,7 @@ def main():
     res = []
     for (pl0, n), prog in zip(cmds, progs):
         v.err = 0
+        v.stg_tag = None                          # 新命令 (err_clr): ST 半個 line 的暫存失效
         for ins in prog:
             st = {}
             f = V.dec(ins)

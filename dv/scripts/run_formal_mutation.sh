@@ -153,12 +153,15 @@ mut npu_vec $V err_nostick  "    else if (err_clr)          err <= 1'b0;" "    e
 mut npu_vec $V ill_st       "(ins.op == VOP_ST && ins.fn > 3'd5)" "(ins.op == VOP_ST && ins.fn > 3'd6)"
 mut npu_vec $V rd_line      "assign rd_line   = ins.line;" "assign rd_line   = ins.line ^ 26'd1;"
 mut npu_vec $V reg_all      "if (we && ins.vd == 3'(r)) q <= wd;" "if (we) q <= wd;"
-mut npu_vec $V st_illegal   "wire is_st = ins_valid && !illegal && ins.op == VOP_ST && !st_stg;" "wire is_st = ins_valid && ins.op == VOP_ST && !st_stg;"
+mut npu_vec $V st_illegal   "wire is_st = ins_valid && !illegal && ins.op == VOP_ST && !st_stg && !st_bad;" "wire is_st = ins_valid && ins.op == VOP_ST && !st_stg && !st_bad;"
 mut npu_vec $V ill_topk     "(ins.op == VOP_TOPK && ins.fn > 3'd1)" "(ins.op == VOP_TOPK && ins.fn > 3'd2)"
 # v6.3.19 訓練指令: 非法 fn 當合法、半個 line 的暫存 ST 也寫 L2、SEED 寫 vd、op 15 當合法
 mut npu_vec $V ill_fma      "(ins.op == VOP_FMA && ins.fn > 3'd3)" "(ins.op == VOP_FMA && ins.fn > 3'd4)"
 mut npu_vec $V ill_rng      "(ins.op == VOP_RNG && ins.fn > 3'd2)" "(ins.op == VOP_RNG && ins.fn > 3'd3)"
-mut npu_vec $V stg_writes   "wire is_st = ins_valid && !illegal && ins.op == VOP_ST && !st_stg;" "wire is_st = ins_valid && !illegal && ins.op == VOP_ST;"
+mut npu_vec $V stg_writes   "wire is_st = ins_valid && !illegal && ins.op == VOP_ST && !st_stg && !st_bad;" "wire is_st = ins_valid && !illegal && ins.op == VOP_ST && !st_bad;"
+mut npu_vec $V half_nobad   "wire is_st = ins_valid && !illegal && ins.op == VOP_ST && !st_stg && !st_bad;" "wire is_st = ins_valid && !illegal && ins.op == VOP_ST && !st_stg;"   # 沒有前半的後半也寫入
+mut npu_vec $V half_nov     "!(stg_v && stg_ln == ins.line && stg_fn == ins.fn)" "!(stg_ln == ins.line && stg_fn == ins.fn)"   # 不看有效位元
+mut npu_vec $V half_noerr   "else if (fire && (illegal || (ins.op == VOP_ST && st_bad))) err" "else if (fire && illegal) err"   # 不合法的後半不設 err
 mut npu_vec $V seed_writes  " && !(ins.op == VOP_RNG && ins.fn == 3'd1);" ";"
 mut npu_vec $V ill_op15     "wire illegal = (ins.op > VOP_RNG) ||" "wire illegal = 1'b0 ||"
 # npu_topk (TOPK 的 bitonic 網路; 0-1 原理, W = 1)

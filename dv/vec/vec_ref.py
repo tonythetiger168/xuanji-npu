@@ -305,11 +305,13 @@ class Vec:
         self.r = [[0] * VL for _ in range(NV)]
         self.err = 0
         self.rs = list(RNG_K)                    # RNG 狀態 (reset 值)
-        self.stg = None                          # 半個 line 的暫存 (無 reset; None = 未寫過)
+        self.stg = None                          # 半個 line 的暫存 (資料無 reset)
+        self.stg_tag = None                      # 暫存有效時 = (line, fn); reset 及後半用過後 = None
 
     def reset(self):
         self.err = 0
         self.rs = list(RNG_K)
+        self.stg_tag = None
 
     def step(self, ins, mem):
         """執行一個指令; mem: dict line → 512 bit 整數 (未寫過的 line 為 0)。"""
@@ -327,11 +329,16 @@ class Vec:
             fmt = [k for k, v in ST_FMT.items() if v == fn][0]
             if fn >= 3:
                 h = st_half(a, b, self.r[f['vd']], fmt, f['imm'], f['part'])
-                if f['part'] & 1:
-                    assert self.stg is not None, 'ST 半個 line: 暫存未寫過'
+                if f['part'] & 1:                # 後半: 只在暫存有效且同 line / fn 時寫入, 否則 err; 用過即失效
+                    ok = self.stg_tag == (f['line'], fn)
+                    self.stg_tag = None
+                    if not ok:
+                        self.err = 1
+                        return
                     mem[f['line']] = (h << 256) | self.stg
                 else:
                     self.stg = h
+                    self.stg_tag = (f['line'], fn)
             else:
                 mem[f['line']] = st_line(a, b, fmt, f['imm'])
         elif op == 'ADD':
@@ -386,6 +393,7 @@ def run(prog, mem):
             if ins == RESET:
                 v.reset()
             v.err = 0
+            v.stg_tag = None                     # err_clr (= 引擎的新命令) 也讓暫存失效
             recs.append((0, 4 if ins == RESET else 5, 0, 0))
             continue
         f = dec(ins)

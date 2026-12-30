@@ -13,6 +13,7 @@ FILES="rtl/common/npu_pkg.sv rtl/common/clock_gate.sv rtl/fp/fp_add.sv rtl/fp/fp
 nk=0; nt=0; surv=0
 mut() {   # name file old new
   local n=$1 f=$2
+  [ -n "${ONLY:-}" ] && ! [[ $n =~ ^(${ONLY})$ ]] && return   # ONLY=<regex>: 只跑名稱符合的 mutant
   python3 - "$3" "$4" "$M/$n.sv" "$f" <<'PY' || { echo "$n: pattern not found"; surv=1; return; }
 import sys
 o, nw, out, f = sys.argv[1:5]
@@ -105,6 +106,15 @@ mut tr_q8_fmt    $V "(ins.fn == 3'd3) ? 256'(h_e4) : (ins.fn == 3'd4) ? 256'(h_e
 mut tr_b8        $V "assign h_b8[e] = x[7:0];" "assign h_b8[e] = x[15:8];"                                          # 位元組打包取錯位元
 mut tr_half_ord  $V "default: wr_data = {half, stg};" "default: wr_data = {stg, half};"                            # 兩半顛倒
 mut tr_stg_gate  $V "clock_gate u_scg (.clk(clk), .en(stg_we)," "clock_gate u_scg (.clk(clk), .en(1'b0),"         # 暫存的時脈不開
+mut tr_half_v    $V "!(stg_v && stg_ln == ins.line && stg_fn == ins.fn)" "!(1'b1 && stg_ln == ins.line && stg_fn == ins.fn)"   # 後半不看有效位元
+mut tr_half_ln   $V "!(stg_v && stg_ln == ins.line && stg_fn == ins.fn)" "!(stg_v && stg_fn == ins.fn)"                       # 不比 line
+mut tr_half_fn   $V "!(stg_v && stg_ln == ins.line && stg_fn == ins.fn)" "!(stg_v && stg_ln == ins.line)"                     # 不比 fn
+mut tr_half_use  $V "else if (stg_use || err_clr) stg_v <= 1'b0;" "else if (err_clr) stg_v <= 1'b0;"                           # 前半可用多次
+mut tr_half_clr  $V "else if (stg_use || err_clr) stg_v <= 1'b0;" "else if (stg_use) stg_v <= 1'b0;"                           # 新命令不清除
+mut tr_half_rst  $V "if (!rst_n)       stg_v <= 1'b0;" "if (!rst_n)       stg_v <= 1'b1;"                                       # reset 後有效
+mut tr_half_err  $V "else if (fire && (illegal || (ins.op == VOP_ST && st_bad))) err" "else if (fire && illegal) err"           # 不合法的後半不設 err
+mut tr_half_wr   $V "&& !st_stg && !st_bad;" "&& !st_stg;"                                                                   # 不合法的後半照樣寫入
+mut tr_half_tag  $V "begin stg <= half; stg_ln <= ins.line; stg_fn <= ins.fn; end" "begin stg <= half; stg_fn <= ins.fn; end"  # 不記 line
 # ---- fp_fma / fp_small_enc (以 fma_tb 執行) ----
 python3 dv/vec/gen_fma_vectors.py $M/f1 1 40000 > /dev/null
 mut_f() {   # name file old new

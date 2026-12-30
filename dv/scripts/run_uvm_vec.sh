@@ -4,11 +4,14 @@
 #   SVA / 功能 coverage: dv/vec/npu_vec_sva.sv、npu_vec_eng_sva.sv (bind); FSM: gen_fsm_cov.py (pyslang)。
 #   報告: line / branch / expr / toggle / fsm + covergroup + SVA cover, 套用 dv/vec/waivers.txt, 要求 100%。
 # 需求: pip install cocotb==2.1.* pyuvm==5.0.* pyslang==12.1.0 numpy
-# 用法: dv/scripts/run_uvm_vec.sh [seeds=4] [n_ins=6000] [eng_cmds=60]   (RESUME=1: 保留建置)
+# 用法: dv/scripts/run_uvm_vec.sh [seeds=4] [n_ins=6000] [eng_cmds=60]
+#   RESUME=1: 建置清單 (所有原始碼 / include 目錄檔案的 sha256、Verilator 版本、建置參數) 相同時沿用執行檔
+#   ONLY=<regex>: 只跑名稱相符的執行 → 結果標成 PARTIAL (不是 PASS); 沒有相符的執行 → FAIL
+#   REPORT_ONLY=1: 不執行, 只讀既有的 coverage 檔出報告 → 標成 REPORT-ONLY (不宣稱 PASS)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 NS=${1:-4}; NI=${2:-6000}; NC=${3:-60}
-B=$PWD/build/uvm_vec; [ "${RESUME:-0}" = 1 ] || rm -rf "$B"; mkdir -p "$B"; [ "${REPORT_ONLY:-0}" = 1 ] || rm -f "$B"/cov_*.dat
+B=$PWD/build/uvm_vec; [ "${RESUME:-0}" = 1 ] || rm -rf "$B"; mkdir -p "$B"; [ "${REPORT_ONLY:-0}" = 1 ] || rm -f "$B"/cov_*.dat; rm -f "$B/runs.txt"
 PKG="rtl/common/npu_pkg.sv rtl/common/npu_vec_pkg.sv rtl/common/clock_gate.sv"
 FP="rtl/fp/fp_add.sv rtl/fp/fp_mul.sv rtl/fp/fp_narrow.sv rtl/fp/fp_widen.sv rtl/fp/sfu.sv rtl/fp/fp_max.sv rtl/fp/fp_small_dec.sv rtl/fp/fp_mx_scale.sv rtl/fp/fp_from_int.sv rtl/fp/fp_fma.sv rtl/fp/fp_small_enc.sv"
 python3 dv/scripts/gen_fsm_cov.py -I rtl/common $PKG rtl/npu/npu_vec.sv rtl/npu/npu_vec_eng.sv --top npu_vec_eng --split -o "$B/fsm_new" --json "$B/fsm.json" > "$B/fsm.txt"
@@ -29,13 +32,31 @@ class V(Verilator):
     # runner 預設 --public-flat-rw 讓全設計 public: ICG 衍生時脈會與 clk 上的正反器競爭; 改由 *.vlt 只公開頂層
     def _build_command(self):
         from pathlib import Path
-        from cocotb_tools.runner import outdated
         exe = Path(self.build_dir) / self.hdl_toplevel
-        if os.environ.get('RESUME') == '1' and exe.exists() and not outdated(exe, [s.value for s in self._sources + self._verilog_sources]):
-            return []                                  # RESUME: 原始碼沒有比執行檔新就不重建 (runner 的 Verilator 一律重建)
+        man = Path(self.build_dir) / 'build.manifest'
+        cur = manifest(self)
+        # RESUME: 只有建置清單 (所有原始碼 / include 目錄內容的 sha256、Verilator 版本、建置參數) 完全相同才沿用執行檔
+        if os.environ.get('RESUME') == '1' and exe.exists() and man.exists() and man.read_text() == cur:
+            print('RESUME: build manifest unchanged, reusing', exe)
+            return []
+        if man.exists():
+            man.unlink()
         cmds = super()._build_command()
         cmds[0] = [a for a in cmds[0] if a != '--public-flat-rw']
+        self._man = (man, cur)
         return cmds
+
+
+def manifest(r):
+    import glob, hashlib, subprocess
+    files = [str(getattr(s, 'value', s)) for s in r._sources + r._verilog_sources]
+    for d in r.includes:
+        files += sorted(glob.glob(str(d) + '/*.sv*'))
+    h = ['verilator ' + subprocess.run(['verilator', '--version'], capture_output=True, text=True).stdout.strip(),
+         'args ' + ' '.join(str(getattr(a, 'value', a)) for a in r._build_args)]
+    for f in sorted(set(files)):
+        h.append(hashlib.sha256(open(f, 'rb').read()).hexdigest() + '  ' + os.path.relpath(f))
+    return '\n'.join(h) + '\n'
 
 
 e = os.environ
@@ -46,6 +67,9 @@ rv.build(sources=e['UVM_SRC_V'].split(), hdl_toplevel='vec_top', includes=['rtl/
          waves=False, always=False, build_args=args)
 re_.build(sources=e['UVM_SRC_E'].split(), hdl_toplevel='vec_eng_top', includes=['rtl/common', 'rtl/fp'], build_dir=b + '/sim_e',
           waves=False, always=False, build_args=args)
+for r_ in (rv, re_):
+    if getattr(r_, '_man', None):
+        r_._man[0].write_text(r_._man[1])              # 建置成功後才寫清單
 runs = []
 for s in range(1, ns + 1):
     runs.append((rv, 'vec_top', 'VecTest', 's%d' % s, {'SEED': s, 'NINS': ni, 'KERNELS': int(s == 1)}, []))
@@ -59,25 +83,60 @@ for r_ in (1, 2):
 only = e.get('ONLY')
 if e.get('REPORT_ONLY') == '1':
     sys.exit(0)
-bad = 0
+import time, xml.etree.ElementTree as ET
+bad = npass = nrun = 0
 for r, top, tc, name, env, pa in runs:
     if only and not re.fullmatch(only, name):
         continue
-    log = '%s/%s.log' % (b, name)
+    nrun += 1
+    log, xmlf, cov = '%s/%s.log' % (b, name), '%s/%s.xml' % (b, name), '%s/cov_%s.dat' % (b, name)
+    for f in (log, xmlf, cov):                         # 不接受上一次留下的 log / XML / coverage
+        if os.path.exists(f):
+            os.remove(f)
     sd = b + ('/sim_v' if top == 'vec_top' else '/sim_e')
+    t0 = time.time()
+    why = []
     try:
         r.test(test_module='test_vec', testcase=tc, hdl_toplevel=top, build_dir=sd, test_dir=sd,
-               plusargs=pa + ['+verilator+coverage+file+%s/cov_%s.dat' % (b, name)], results_xml='%s/%s.xml' % (b, name),
+               plusargs=pa + ['+verilator+coverage+file+' + cov], results_xml=xmlf,
                extra_env={k: str(v) for k, v in env.items()}, log_file=log)
+    except SystemExit as x:
+        if x.code not in (None, 0):
+            why.append('SystemExit %s' % x.code)
     except BaseException as x:
-        print('runner:', x)
+        why.append('runner exception %r' % x)
+    # 判定: 本次產生的 results XML 剛好 1 個 test (tc), failures / errors / skipped 都是 0
+    try:
+        ts = ET.parse(xmlf).getroot().findall('.//testsuite')
+        tcs = [c for t_ in ts for c in t_.findall('testcase')]
+        cnt = {k: sum(int(t_.get(k, 0)) for t_ in ts) for k in ('tests', 'failures', 'errors', 'skipped')}
+        if os.path.getmtime(xmlf) < t0:
+            why.append('stale XML')
+        if cnt['tests'] != 1 or [c.get('name') for c in tcs] != [tc]:
+            why.append('expected 1 test %s, got %d %s' % (tc, cnt['tests'], [c.get('name') for c in tcs]))
+        if cnt['failures'] or cnt['errors'] or cnt['skipped'] or any(c.find(k) is not None for c in tcs for k in ('failure', 'error', 'skipped')):
+            why.append('XML failures %d errors %d skipped %d' % (cnt['failures'], cnt['errors'], cnt['skipped']))
+    except Exception as x:
+        why.append('no results XML (%s)' % x.__class__.__name__)
     t = open(log, errors='replace').read() if os.path.exists(log) else ''
-    ok = 'TB PASS' in t and 'Assertion failed' not in t and 'FAIL=0' in t and os.path.exists('%s/cov_%s.dat' % (b, name))
-    m = re.search(r'UVMVEC(ENG)?:.*', t)
-    print(('PASS ' if ok else 'FAIL ') + name + '  ' + (m.group(0) if m else ''), flush=True)
+    m = re.search(r'UVMVEC(ENG)?: seed=(\d+) .*errors=(\d+)', t)
+    if not m or int(m.group(2)) != int(env['SEED']) or int(m.group(3)) != 0 or bool(m.group(1)) != (top == 'vec_eng_top'):
+        why.append('missing/incorrect summary (seed=%d errors=0 expected)' % env['SEED'])
+    if 'TB PASS' not in t or 'Assertion failed' in t:
+        why.append('no TB PASS, or assertion failed')
+    if not os.path.exists(cov) or os.path.getmtime(cov) < t0:
+        why.append('no coverage file from this run')
+    ok = not why
+    npass += ok
+    print(('PASS ' if ok else 'FAIL ') + name + '  ' + (m.group(0) if m else '') + ('' if ok else '  [' + '; '.join(why) + ']'), flush=True)
     if not ok:
         bad = 1
         print('\n'.join([l for l in t.splitlines() if re.search('MISMATCH|Assertion|ERROR|Error|Traceback', l)][:8]) or t[-1500:])
+print('UVM runs: %d selected of %d, %d PASS' % (nrun, len(runs), npass))
+if nrun == 0:
+    print('ONLY matched no run')
+    bad = 1
+open(b + '/runs.txt', 'w').write('%d %d %d\n' % (nrun, len(runs), npass))
 sys.exit(bad)
 PYEOF
 # cocotb 以絕對路徑編譯: coverage 檔內的路徑改成相對於 repo (與 SV 測試平台的報告、waiver 一致)
@@ -90,4 +149,11 @@ python3 dv/scripts/cov_report.py "$B"/cov_*.dat --by-module --rtl "^(rtl/(npu/np
 echo "=== functional coverage (covergroup) + SVA cover (user)"
 python3 dv/scripts/cov_report.py "$B"/cov_*.dat --by-module --rtl '^dv/vec/npu_vec(_eng)?_sva' --types covergroup,user \
   --expect dv/vec/npu_vec_sva.sv --expect dv/vec/npu_vec_eng_sva.sv --waivers dv/vec/waivers.txt --require 100 --list "${LIST:-40}" || fail=1
-[ "$fail" -eq 0 ] && echo "##### uvm vec PASS" || { echo "##### uvm vec FAIL"; exit 1; }
+if [ "${REPORT_ONLY:-0}" = 1 ]; then
+  echo "##### uvm vec REPORT-ONLY (no runs in this invocation; coverage from existing files, not a PASS)"; [ "$fail" -eq 0 ] || exit 1; exit 0
+fi
+[ -f "$B/runs.txt" ] || { echo "##### uvm vec FAIL (no run record)"; exit 1; }
+read -r NRUN NALL NPASS < "$B/runs.txt"
+[ "$fail" -ne 0 ] && { echo "##### uvm vec FAIL"; exit 1; }
+[ "$NRUN" -ne "$NALL" ] && { echo "##### uvm vec PARTIAL ($NRUN of $NALL runs, all PASS; not a full acceptance)"; exit 0; }
+echo "##### uvm vec PASS"

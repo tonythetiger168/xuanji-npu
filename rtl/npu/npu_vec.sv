@@ -49,10 +49,16 @@ module npu_vec
                  (ins.op == VOP_TOPK && ins.fn > 3'd1) || (ins.op == VOP_FMA && ins.fn > 3'd3) ||
                  (ins.op == VOP_CMP && ins.fn > 3'd6) || (ins.op == VOP_RNG && ins.fn > 3'd2);
   // ST fn 3..5 (半個 line) 的 part[0] = 0: 只存入暫存, 不寫 L2
+  // part[0] = 1 只在暫存有效 (reset 後寫過、還沒被用掉) 且與存入時同一 line、同一 fn 才寫入; 否則不寫 L2、設 err。
+  // 不論寫不寫, part[0] = 1 都把暫存標成已用 (consume once); err_clr (npu_vec_eng: 新命令開始) 也清除: 前半只對同一個命令有效
+  logic        stg_v;                              // 暫存有效
+  logic [25:0] stg_ln;                             // 存入時的 line / fn
+  logic [2:0]  stg_fn;
   wire st_half = ins.fn >= 3'd3;
   wire st_stg  = st_half && !ins.part[0];
+  wire st_bad  = st_half && ins.part[0] && !(stg_v && stg_ln == ins.line && stg_fn == ins.fn);
   wire is_ld = ins_valid && !illegal && ins.op == VOP_LD;
-  wire is_st = ins_valid && !illegal && ins.op == VOP_ST && !st_stg;
+  wire is_st = ins_valid && !illegal && ins.op == VOP_ST && !st_stg && !st_bad;
   assign rd_req    = is_ld;
   assign rd_line   = ins.line;
   assign wr_req    = is_st;
@@ -61,11 +67,12 @@ module npu_vec
   wire fire = ins_valid && ins_ready;
   wire we   = fire && !illegal && ins.op != VOP_NOP && ins.op != VOP_ST && !(ins.op == VOP_RNG && ins.fn == 3'd1);
   wire stg_we = fire && !illegal && ins.op == VOP_ST && st_stg;
+  wire stg_use = fire && !illegal && ins.op == VOP_ST && st_half && ins.part[0];   // 後半 (合法或不合法) 用掉暫存
   wire rng_we = fire && !illegal && ins.op == VOP_RNG && ins.fn <= 3'd1;
 
   always_ff @(posedge clk or negedge rst_n)
     if (!rst_n)                err <= 1'b0;
-    else if (fire && illegal)  err <= 1'b1;
+    else if (fire && (illegal || (ins.op == VOP_ST && st_bad))) err <= 1'b1;   // 不合法指令, 或沒有對應前半的 ST 後半
     else if (err_clr)          err <= 1'b0;
 
   // ---------------- 載入: 格式轉換 ----------------
@@ -260,7 +267,11 @@ module npu_vec
   logic [255:0] stg;
   logic sclk;
   clock_gate u_scg (.clk(clk), .en(stg_we), .test_en(test_en), .clk_out(sclk));
-  always_ff @(posedge sclk) if (stg_we) stg <= half;
+  always_ff @(posedge sclk) if (stg_we) begin stg <= half; stg_ln <= ins.line; stg_fn <= ins.fn; end
+  always_ff @(posedge clk or negedge rst_n)        // 有效位元有 reset; 資料 / line / fn 不必
+    if (!rst_n)       stg_v <= 1'b0;
+    else if (stg_we)  stg_v <= 1'b1;
+    else if (stg_use || err_clr) stg_v <= 1'b0;
   always_comb
     unique case (ins.fn)
       3'd0:    wr_data = 512'(a);
@@ -288,7 +299,17 @@ module npu_vec
                      (f_op == 4'd13 && f_fn > 3'd6) || (f_op == 4'd14 && f_fn > 3'd2);
   wire f_part0 = ins[58];                                // part[0] (ins[60:58] = part)
   wire f_ld   = ins_valid && !f_ill && f_op == 4'd1;
-  wire f_st   = ins_valid && !f_ill && f_op == 4'd2 && !(f_fn >= 3'd3 && !f_part0);
+  // ST 半個 line 的暫存有效位元 (檢查器自己的模型): 前半存入 → 有效; 後半 (合法或不合法) → 用掉
+  logic        f_sv;
+  logic [25:0] f_sln;
+  logic [2:0]  f_sfn;
+  wire f_sth  = ins_valid && !f_ill && f_op == 4'd2 && f_fn >= 3'd3;
+  wire f_bad  = f_fn >= 3'd3 && f_part0 && !(f_sv && f_sln == ins[25:0] && f_sfn == f_fn);
+  always @(posedge clk or negedge rst_n)
+    if (!rst_n) f_sv <= 1'b0;
+    else if (f_sth && ins_ready && !f_part0) begin f_sv <= 1'b1; f_sln <= ins[25:0]; f_sfn <= f_fn; end
+    else if ((f_sth && ins_ready && f_part0) || err_clr) f_sv <= 1'b0;
+  wire f_st   = ins_valid && !f_ill && f_op == 4'd2 && !(f_fn >= 3'd3 && !f_part0) && !f_bad;
   wire f_fire = ins_valid && ins_ready;
   wire f_wr   = f_fire && !f_ill && f_op != 4'd0 && f_op != 4'd2 && !(f_op == 4'd14 && f_fn == 3'd1);
   always @(*) begin
@@ -298,12 +319,17 @@ module npu_vec
     if (f_ld) begin assert (rd_line == ins.line); end
     if (f_st) begin assert (wr_line == ins.line); end
     assert (ins_ready == (f_ld ? rd_gnt : f_st ? wr_gnt : 1'b1));
+    // 歸納用的不變式: RTL 的暫存有效位元 / line / fn 與檢查器的模型一致
+    if (rst_n) begin
+      assert (stg_v == f_sv);
+      if (f_sv) begin assert (stg_ln == f_sln && stg_fn == f_sfn); end
+    end
   end
   // err: reset 清除; 之後 = 前一拍 err 或「前一拍接受了非法指令」
   always @(posedge clk)
     if (f_past) begin
       if (!$past(rst_n) || !rst_n) begin assert (!err); end
-      else begin assert (err == (($past(err) && !$past(err_clr)) || $past(f_fire && f_ill))); end
+      else begin assert (err == (($past(err) && !$past(err_clr)) || $past(f_fire && (f_ill || (f_op == 4'd2 && f_bad))))); end
     end
   // 暫存器檔: 第 r 個暫存器只在前一拍接受了寫入它的指令時改變 (含 reset 期間; 暫存器檔無 reset)
   for (genvar r = 0; r < NV; r++) begin : g_f
@@ -314,6 +340,8 @@ module npu_vec
   always @(posedge clk) begin
     cover (f_past && rst_n && rd_req && !rd_gnt);
     cover (f_past && rst_n && err);
+    cover (f_past && rst_n && f_sth && f_part0 && f_sv && !f_bad && wr_gnt);   // 合法的後半寫入
+    cover (f_past && rst_n && f_sth && f_part0 && f_sv && f_bad);              // 有效暫存但 line / fn 不同
   end
 `endif
 endmodule : npu_vec

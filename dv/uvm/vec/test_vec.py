@@ -190,6 +190,7 @@ class VecScoreboard(uvm_component):
         else:
             self.n_kind[5] += 1
         self.v.err = 0
+        self.v.stg_tag = None                        # err_clr 也讓 ST 半個 line 的暫存失效
 
     def fire(self, ins):
         d, v = self.dut, self.v
@@ -431,6 +432,7 @@ class VecEngTest(uvm_test):
         exp = []
         for prog in progs:
             v.err = 0
+            v.stg_tag = None                         # 新命令: err_clr 讓 ST 半個 line 的暫存失效
             for ins in prog:
                 f = V.dec(ins)
                 if V.legal(f) and V.OPN[f['op']] == 'ST':

@@ -159,7 +159,7 @@ def train_seq(r, mem0, mem, nxt):
             imm = g
         part = r.getrandbits(3) & 6
         p += [V.enc('LD', vd=1, line=la), V.enc('LD', vd=2, line=lb),
-              V.enc('ST', fn=V.ST_FMT[fmt], vd=4, va=1, vb=2, part=part, imm=imm, line=0),
+              V.enc('ST', fn=V.ST_FMT[fmt], vd=4, va=1, vb=2, part=part, imm=imm, line=nxt[0]),
               V.enc('ST', fn=V.ST_FMT[fmt], vd=4, va=2, vb=1, part=part | 1, imm=imm, line=nxt[0])]
         nxt[0] += 1
     elif k == 2:
@@ -180,6 +180,24 @@ def train_seq(r, mem0, mem, nxt):
     return p
 
 
+def half_seq(r, lines):
+    """ST 半個 line 的定向序列: 合法的兩半 (中間夾其他指令) 與不合法的後半 (必須不寫 L2、設 err、不誤用舊的前半):
+    reset 後沒有前半、前半 → reset → 後半、前半 line A → 後半 line B、fn 不同、同一個前半用兩次。"""
+    def st(fn, part, ln, va=1, vb=2):
+        return V.enc('ST', fn=fn, vd=r.getrandbits(3), va=va, vb=vb, part=part | (r.getrandbits(2) << 1), imm=r.getrandbits(32), line=ln)
+    a, b = r.sample(lines, 2)
+    f, g = r.sample([3, 4, 5], 2)
+    return [V.RESET, st(f, 1, a), V.ERRCLR,                                   # reset 後沒有前半
+            st(f, 0, a), V.RESET, st(f, 1, a), V.ERRCLR,                      # 前半 → reset → 後半
+            st(f, 0, a), st(f, 1, b), V.ERRCLR,                               # line 不同
+            st(f, 0, a), st(g, 1, a), V.ERRCLR,                               # fn 不同
+            st(f, 0, a), V.enc('ADD', vd=3, va=1, vb=2), st(f, 1, a, 2, 1),   # 合法 (中間夾其他指令)
+            st(f, 1, a), V.ERRCLR,                                            # 同一個前半用第二次
+            st(f, 0, b), st(f, 0, a), st(f, 1, b), V.ERRCLR,                  # 前半被新的前半取代: 舊的 line 不再有效
+            st(f, 0, a), V.ERRCLR, st(f, 1, a), V.ERRCLR,                     # 前半 → err_clr (新命令) → 後半
+            st(f, 0, a), st(f, 1, a)]                                         # 合法
+
+
 def make(seed, n):
     """受約束隨機程式: 回傳 (初始 L2 內容 dict line → 512 bit, 程式 [指令 / RESET / ERRCLR])。
     (pyuvm 環境 dv/uvm/vec 也直接呼叫, 以 vec_ref.Vec 逐指令預測)"""
@@ -192,14 +210,20 @@ def make(seed, n):
     ops = (['LD'] * 6 + ['ST'] * 4 + ['ADD', 'SUB', 'MUL'] * 2 + ['MAX', 'SFU', 'SFU', 'SPLAT', 'RSUM', 'RMAX', 'NOP']
            + ['TOPK'] * 2 + ['FMA'] * 2 + ['CMP'] * 3 + ['RNG'] * 2)
     nxt = [0x300000]
-    stg_ok = False
+    p0 = None                                        # 最近的前半 (line, fn): 隨機的後半多半與它相同 (合法)
+    # RNG: 上電 reset (rst_n 從 0 開始, 沒有下降沿: 靠 reset 期間開著的 RNG 時脈) 後第一個 RAND 必須是 K 的 xorshift;
+    # 前進後再 reset 也必須回到 K
+    prog += [V.enc('RNG', fn=0, vd=6), V.RESET, V.enc('RNG', fn=0, vd=6)]
+    prog += half_seq(r, lines)
     for _ in range(n):
         x = r.random()
         if x < 0.004:
             prog.append(V.RESET)
+            p0 = None
             continue
         if x < 0.008:
             prog.append(V.ERRCLR)
+            p0 = None
             continue
         if x < 0.02:                                 # 非法編碼
             k = r.randint(0, 7)
@@ -214,7 +238,7 @@ def make(seed, n):
         if x < 0.06:                                 # 訓練指令的導向序列
             sq = train_seq(r, mem0, mem, nxt)
             if any(V.dec(i)['op'] == 2 and V.dec(i)['fn'] >= 3 for i in sq):
-                stg_ok = True
+                p0 = None                            # 序列以後半結束: 暫存已用掉
             prog += sq
             continue
         op = r.choice(ops)
@@ -226,10 +250,13 @@ def make(seed, n):
             imm = r.choice([r.randint(0, 4096) * 16, 0xFFFFFFF0 + r.randint(0, 15), r.getrandbits(32)])
         ln = r.choice(lines) if r.random() < 0.95 else r.getrandbits(26)
         part = r.getrandbits(3)
-        if op == 'ST' and fn >= 3:                   # 半個 line: 暫存寫過之前先做 part[0] = 0
-            if not stg_ok:
-                part &= 6
-            stg_ok = True
+        if op == 'ST' and fn >= 3:                   # 半個 line: 後半多半接在同 line / fn 的前半之後 (合法), 其餘不合法
+            if part & 1:
+                if p0 and r.random() < 0.75:
+                    ln, fn = p0
+                p0 = None
+            else:
+                p0 = (ln, fn)
         if op == 'CMP' and fn == 6 and r.random() < 0.7:
             imm = r.choice([8, 15, 0, 1, 254, 255]) | (r.getrandbits(24) << 8)
         prog.append(V.enc(op, fn=fn, vd=r.getrandbits(3), va=r.getrandbits(3), vb=r.getrandbits(3),

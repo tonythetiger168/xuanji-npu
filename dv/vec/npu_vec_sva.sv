@@ -12,6 +12,9 @@ module npu_vec_sva
   input logic rd_req, rd_gnt, wr_req, wr_gnt,
   input logic illegal, fire, we,
   input logic st_stg, stg_we, rng_we,                   // v6.3.19: ST 半個 line 存入暫存 / RNG 狀態寫入
+  input logic st_bad, stg_v, stg_use,                   // ST 後半沒有對應的前半 / 暫存有效 / 後半用掉暫存
+  input logic [25:0] stg_ln,
+  input logic [2:0] stg_fn,
   input logic [255:0] stg,
   input logic [VL-1:0][31:0] rs,
   input logic [NV-1:0][VL-1:0][31:0] vr,
@@ -24,8 +27,16 @@ module npu_vec_sva
   m_hold: assume property (ins_valid && !ins_ready |=> ins_valid && $stable(ins));
 
   a_rd_ld:   assert property (rd_req |-> ins_valid && ins.op == VOP_LD && !illegal);
-  a_wr_st:   assert property (wr_req |-> ins_valid && ins.op == VOP_ST && !illegal && !st_stg);
-  a_wr_all:  assert property (ins_valid && ins.op == VOP_ST && !illegal && !st_stg |-> wr_req);
+  a_wr_st:   assert property (wr_req |-> ins_valid && ins.op == VOP_ST && !illegal && !st_stg && !st_bad);
+  a_wr_all:  assert property (ins_valid && ins.op == VOP_ST && !illegal && !st_stg && !st_bad |-> wr_req);
+  // ST 後半只寫入同一 line / fn 的有效前半; 暫存用一次就失效; 不合法的後半設 err
+  a_half_ok: assert property (wr_req && ins.fn >= 3'd3 |-> stg_v && stg_ln == ins.line && stg_fn == ins.fn);
+  a_bad_def: assert property (st_bad == (ins.fn >= 3'd3 && ins.part[0] && !(stg_v && stg_ln == ins.line && stg_fn == ins.fn)));
+  a_stg_v1:  assert property (stg_we |=> stg_v);
+  a_stg_v0:  assert property ((stg_use || err_clr) && !stg_we |=> !stg_v);
+  a_stg_vk:  assert property (!stg_we && !stg_use && !err_clr |=> stg_v == $past(stg_v));
+  c_stg_clr: cover property (stg_v && err_clr && !stg_we);          // 新命令開始時清掉前一個命令留下的前半
+  a_bad_err: assert property (fire && ins.op == VOP_ST && !illegal && st_bad |=> err);
   // 半個 line 的暫存: 只在 part[0] = 0 的 ST fn 3..5 被接受的拍改變; RNG 狀態只在 RAND / SEED (或 reset) 改變
   a_stg:     assert property (!stg_we |=> $stable(stg));
   a_stg_we:  assert property (stg_we |-> fire && !illegal && ins.op == VOP_ST && ins.fn >= 3'd3 && !ins.part[0]);
@@ -37,8 +48,8 @@ module npu_vec_sva
   a_rdy_alu: assert property (ins_valid && !rd_req && !wr_req |-> ins_ready);
   a_err_set: assert property (fire && illegal |=> err);
   a_err_stk: assert property (err && !err_clr |=> err);
-  a_err_clr: assert property (err_clr && !(fire && illegal) |=> !err);
-  a_err_why: assert property (!err ##1 err |-> $past(fire && illegal));
+  a_err_clr: assert property (err_clr && !(fire && (illegal || ins.op == VOP_ST && st_bad)) |=> !err);
+  a_err_why: assert property (!err ##1 err |-> $past(fire && (illegal || ins.op == VOP_ST && st_bad)));
   c_err_clr: cover property (err && err_clr);
   a_we:      assert property (we |-> fire && !illegal && ins.op != VOP_NOP && ins.op != VOP_ST &&
                                   !(ins.op == VOP_RNG && ins.fn == 3'd1));
@@ -52,6 +63,11 @@ module npu_vec_sva
   c_err:     cover property (fire && illegal && err);          // 已有 err 時再遇到非法指令
   c_te_we:   cover property (test_en && we);
   c_stg_wr:  cover property (stg_we ##1 (fire && ins.op == VOP_ST && ins.fn >= 3'd3 && ins.part[0] && !illegal));  // 典型的兩半
+  // 不合法的後半: 沒有前半 (reset 後 / 已用掉) / line 不同 / fn 不同; 後半等 grant 時暫存保持
+  c_bad_nov: cover property (fire && ins.op == VOP_ST && !illegal && st_bad && !stg_v);
+  c_bad_ln:  cover property (fire && ins.op == VOP_ST && !illegal && st_bad && stg_v && stg_ln != ins.line);
+  c_bad_fn:  cover property (fire && ins.op == VOP_ST && !illegal && st_bad && stg_v && stg_ln == ins.line && stg_fn != ins.fn);
+  c_half_wt: cover property (wr_req && !wr_gnt && ins.fn >= 3'd3);
   c_rng_seq: cover property (rng_we && ins.fn == 3'd0 ##1 rng_we && ins.fn == 3'd0);      // 連續 RAND
 
   // TOPK: 結果降序; 結果中來自候選 (va) 的個數; 候選與目前的前 16 同值 (由索引決定先後)
