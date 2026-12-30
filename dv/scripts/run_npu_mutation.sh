@@ -129,7 +129,7 @@ mut cu_spm_l2     $CU "t_left <= t_left - 1'b1; a_spm <= u_spm;" "t_left <= t_le
 mut cu_spm_cap    $CU "u_spm <= cmd_spm && ((32'(cmd_k) + SPL - 1) / SPL <= SPM_L);" "u_spm <= cmd_spm;"          # A 超過容量仍用 SPM
 mut cu_bts        $CU "b_ptr <= b_base + bts; b_base <= b_base + bts;" "b_ptr <= b_base + bts; b_base <= b_base;"   # B tile 位移不累加
 mut cu_cts        $CU "c_cmd <= c_cmd + cts;" "c_cmd <= c_cmd;"                                                 # C tile 位移不累加
-mut cu_early_done $CU "assign w_end = f_w ? W_DONE" "assign w_end = 1'b1 ? W_DONE"                               # 最後 tile 前就 done
+mut cu_early_done $CU "assign w_end   = f_w ? W_DONE" "assign w_end   = 1'b1 ? W_DONE"                               # 最後 tile 前就 done
 mut cu_nxt_aptr   $CU "a_ptr <= a_base; b_ptr <= b_base + bts;" "b_ptr <= b_base + bts;"                         # F_NXT 不重載 A 指標
 mut cu_tend_ptr   $CU "if (!t_end && !o_w) c_ptr <= c_ptr + 1'b1;" "if (!o_w) c_ptr <= c_ptr + 1'b1;"            # t_end 拍仍前進 C 指標 (蓋掉下一個 tile 的起點)
 mut cu_tleft      $CU "F_RUN: if (feed_last) fst <= (t_left != '0) ? F_NXT : F_IDLE;" "F_RUN: if (feed_last) fst <= (t_left > 16'd1) ? F_NXT : F_IDLE;"   # 少算一個 tile

@@ -202,7 +202,7 @@ module npu_gemm_cu_tb #(parameter int N = 8);
       cur.s = {(26-LW)'($urandom()), LW'(slot * SL + SL - CL - 1)};
       cur.os = {(26-LW)'($urandom()), LW'(slot * SL + SL - CL - 2)};
     end
-    cur.k = k; cur.sa = 1'($urandom()); cur.sb = 1'($urandom()); cur.acc = (ur(0, 2) == 0); cur.mx = (ur(0, 2) == 0); cur.fp = (ur(0, 2) == 0); cur.bf = (ur(0, 1) == 0);   // bf 在整數命令也隨機 (應被忽略)
+    cur.k = k; cur.sa = 1'($urandom()); cur.sb = 1'($urandom()); cur.acc = (ur(0, 2) == 0); cur.mx = (ur(0, 1) == 0); cur.fp = (ur(0, 2) == 0); cur.bf = (ur(0, 1) == 0);   // bf 在整數命令也隨機 (應被忽略)
     if (cur.fp && k > KO) fmode = 0;                                  // 長命令: 有限值 (少 NaN / inf)
     cur.of_drv = (ur(0, 2) == 0) ? ur(1, 3) : 0; cur.of = (N >= 8) ? cur.of_drv : 0; cur.ot = 1'($urandom());
     cur.acc_drv = cur.acc; if (cur.of != 0) cur.acc = 0;                // 輸出格式 ≠ 0: CU 忽略累加

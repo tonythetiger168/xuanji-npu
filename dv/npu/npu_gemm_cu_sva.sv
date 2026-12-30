@@ -169,6 +169,8 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   // ---- 累加 (v6.3.14): 寫回器讀舊的 C ----
   // 埠 0 的佔用: 取線器已發出未拿到 grant 的請求先完成 (請求保持另由 a_rd_hold 檢查); 寫回器讀的是正要寫的 line
   a_lk_f:        assert property (lk_f |-> !w_sel);
+  // 寫回器的讀取狀態 (讀舊 C / MX 比例 / FP8 輸出比例) 只在自己的 grant (w_gnt) 離開: 埠 0 被取線器佔用 (lk_f) 時的 grant 不算
+  a_w_rd_gnt:    assert property ((wst == W_RD || wst == W_SC || wst == W_SO) && !w_gnt |=> wst == $past(wst));
   a_wrd_line:    assert property (w_sel |-> rd_req[0] && rd_line[0] == ((wst == W_SC) ? s_w : (wst == W_SO) ? os_w : c_ptr));
   a_wrd_only:    assert property (wst == W_RD |-> x_w);                     // 只有累加命令讀舊的 C
   a_wsc_only:    assert property (wst == W_SC |-> m_w);                     // 只有 MX 命令讀比例 line
@@ -196,6 +198,7 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   a_mx_sc_once:  assert property (wst == W_SC |-> !f_sv);
   a_mx_take:     assert property (take |=> wst == ($past(m_pend) ? W_SC : $past(o8_pend) ? W_SO : W_OUT));
   c_sc_wait_f:   cover property (wst == W_SC && lk_f);
+  c_sc_lk_gnt:   cover property (wst == W_SC && lk_f && rd_gnt[0]);         // 埠 0 的 grant 屬於取線器時, 讀比例要再等 (a_w_rd_gnt)
   c_sc_ovl:      cover property (w_gnt && wst == W_SC && fst == F_RUN);     // 讀比例與下一個命令的取線重疊
   c_sc_stall:    cover property (wst == W_SC && w_sel && !rd_gnt[0]);
   // done 只在含最後一列的 line 寫回 grant 之後出現
