@@ -33,3 +33,7 @@ all-reduce、die 間與卡間互連) 在 [xuanji-core README](https://github.com
 
 階段: **T1** 單 die BF16 微調 (只動本 repo) → **T2** 大模型單卡 (加 xuanji-core 的 HBM、SYNC) →
 **T3** 單卡多 die 資料平行 → **T4** 多卡。以上尚未實作, 數字為估算 (尚未合成)。
+
+**驗證要求 (Tony, 2026-12-30)**: 每個新 block 設計完都走 UVM (pyuvm) 受約束隨機驗證, 五項 coverage 全部 100%:
+line / branch / expression / toggle / functional (covergroup + SVA cover)。洞以測試補上, 或寫明理由豁免;
+另照慣例加 mutation (每個 mutant 都要被抓到)。
