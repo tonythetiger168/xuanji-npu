@@ -85,13 +85,13 @@ module fp_fma (
   // 偏移指數 = (L − 329 + m) + 127 + 進位 = L + m − 202 + 進位 (L + m <= 585)
   wire [9:0]   be  = 10'(L) + 10'(m) + 10'(mr[24]) - 10'd202;          // 只在 !lo 時有意義
   wire         lo  = (10'(L) + 10'(m) + 10'(mr[24])) < 10'd203;         // 偏移指數 < 1 → FTZ
-  wire [22:0]  fr  = mr[24] ? 23'd0 : mr[22:0];
+  wire [22:0]  fr  = mr[22:0];                                         // 進位時 mr = 2^24, 尾數 0
 
   always_comb begin
     if (nan_in || nan_p || (inf_p && ic && sp != sc)) y = 32'h7FC0_0000;
     else if (inf_p)                                 y = {sp, 8'hFF, 23'd0};
     else if (ic)                                    y = {sc, 8'hFF, 23'd0};
-    else if (mag == '0)                             y = {zp && zc && sp && sc, 31'd0};
+    else if (mag == '0)                             y = {sp && sc, 31'd0};      // 同號的非 0 項不會消去成 0
     else if (lo)                                    y = {rs, 31'd0};
     else if (be >= 10'd255)                         y = {rs, 8'hFF, 23'd0};
     else                                            y = {rs, be[7:0], fr};

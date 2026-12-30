@@ -38,6 +38,25 @@ def fma_case(r):
         e = ((a >> 23) & 0xFF) + ((b >> 23) & 0xFF) - 127 + r.randint(-30, 30)
         c = (r.getrandbits(1) << 31) | (max(1, min(254, e)) << 23) | (r.getrandbits(23) & ~((1 << r.randint(0, 22)) - 1))
         return a, b, c
+    if r.random() < 0.3:                          # 乘積恰為捨入的平手 (25 個有效位數, 最低位 = guard), c 很小: 方向只由 sticky 決定
+        while True:
+            fa_ = sum(1 << r.randrange(23) for _ in range(r.randint(1, 3)))
+            fb_ = sum(1 << r.randrange(23) for _ in range(r.randint(1, 3)))
+            P = ((1 << 23) | fa_) * ((1 << 23) | fb_)
+            g = P.bit_length() - 25
+            if (P >> g) & 1 and P & ((1 << g) - 1) == 0:
+                break
+        ea_, eb_ = r.randint(120, 200), r.randint(120, 200)
+        a = (r.getrandbits(1) << 31) | (ea_ << 23) | fa_
+        b = (r.getrandbits(1) << 31) | (eb_ << 23) | fb_
+        ec = max(1, ea_ + eb_ - 127 - r.choice([r.randint(26, 60), r.randint(60, 120)]))
+        return a, b, (r.getrandbits(1) << 31) | (ec << 23) | r.getrandbits(23)
+    if r.random() < 0.3:                          # 乘積的有效位數很短 (低位全 0), c 整個在視窗之下: 結果只靠 sticky
+        a = (r.getrandbits(1) << 31) | (r.randint(116, 254) << 23) | (r.getrandbits(r.randint(0, 6)) << 17)
+        b = (r.getrandbits(1) << 31) | (r.randint(116, 254) << 23) | (r.getrandbits(r.randint(0, 6)) << 17)
+        ec = ((a >> 23) & 0xFF) + ((b >> 23) & 0xFF) - 127 - r.randint(70, 110)
+        if 1 <= ec <= 254:
+            return a, b, (r.getrandbits(1) << 31) | (ec << 23) | r.getrandbits(23)
     if r.random() < 0.5:                          # 兩項的 MSB 對齊 (同號相加進位到視窗最高位)
         a = (r.getrandbits(1) << 31) | (r.randint(64, 190) << 23) | (0x7FFFFF - r.getrandbits(20))
         b = (a & 0x80000000) ^ (r.getrandbits(1) << 31) | (r.randint(64, 190) << 23) | (0x7FFFFF - r.getrandbits(20))
@@ -63,9 +82,13 @@ def main():
             for fmt in ('E4M3', 'E5M2'):
                 ws += G.q8_words(r, fmt, X if X != 255 else 127)
             ws += [r.choice(SP) for _ in range(8)] + [G.rnd_word(r) for _ in range(8)]
+            if X < 255:                           # 最大值附近: 捨入後超過最大值 (由碼的比較飽和) / 平手 / 剛好不超過
+                for fmt in ('E4M3', 'E5M2'):
+                    mx = G.fp8_vals(fmt)[-1]
+                    ws += [G.f32(mx * f * 2.0 ** (X - 127)) for f in (1.01, 1.0625, 1.07, 1.12)]
             for w in ws:
                 f.write('%08x %02x %02x %02x\n' % (w, X, V.enc8(w, X, 'E4M3'), V.enc8(w, X, 'E5M2')))
-    print('fma: %d, enc: %d' % (n, 256 * 80))
+    print('fma: %d' % n)
 
 
 if __name__ == '__main__':
