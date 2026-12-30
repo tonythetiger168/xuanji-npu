@@ -100,7 +100,7 @@ mut dma_overrun  $DMA "wire [OW:0] outst = iss[OW:0] - wr[OW:0];" "wire [OW:0] o
 # (dma_rd_qual / dma_wr_qual: 「外部 gnt 不限定 req」在 npu_dma_mc 內是等價 mutant — npu_rr_lock 只把 grant 給選中的請求者
 #  (formal/npu_rr_lock 證明 sel ⊆ req), 通道看到的 gnt 必伴隨自己的 req。npu_rr_lock 的 rr_gnt_all 涵蓋 grant 分配錯誤)
 mut dma_waddr    $DMA "wire e_step = st ? w_inc : iss_ok;" "wire e_step = iss_ok;"                       # 寫位址用錯計數器
-mut dma_l2line   $DMA : (l2 + 26'(wr));" ": (l2 + 26'(iss));"
+mut dma_l2line   $DMA "dec ? (l2 + 26'({wr, half})) : (l2 + 26'(wr));" "dec ? (l2 + 26'({wr, half})) : (l2 + 26'(iss));"   # 非解碼 L2 寫位址用錯計數器
 mut dma_done     $DMA "assign done      = act && (wr == n);" "assign done      = act && (iss == n);"                # 讀完就完成 (寫尚未完成)
 mut dma_fifo     $DMA "if (f_pop) f_rd <= f_rd + 1'b1;" "if (f_pop && !push) f_rd <= f_rd + 1'b1;"                  # FIFO 讀指標錯
 mut dma_ext31    $DMA ": (erow + 32'(col));   // 外部端" ": ({1'b0, erow[30:0]} + 32'(col));   // 外部端"       # 外部位址高位遺失
