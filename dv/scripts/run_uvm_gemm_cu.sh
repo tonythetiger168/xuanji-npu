@@ -12,7 +12,8 @@ npu_cfg "$CFG"
 B=$PWD/build/uvm_gemm_cu_$CFG; [ "${RESUME:-0}" = 1 ] || rm -rf "$B"; mkdir -p "$B"; rm -f "$B"/cov_*.dat
 RTL="rtl/common/npu_pkg.sv rtl/common/clock_gate.sv rtl/fp/fp_from_int.sv rtl/fp/fp_add.sv rtl/fp/fp_narrow.sv rtl/fp/fp_small_enc.sv
      rtl/npu/npu_pe_mac.sv rtl/npu/npu_mma.sv rtl/npu/npu_gemm_cu.sv"
-python3 dv/scripts/gen_fsm_cov.py -I rtl/common $RTL --top npu_gemm_cu -GN=$N --split -o "$B" --json "$B/fsm.json" > "$B/fsm.txt"
+python3 dv/scripts/gen_fsm_cov.py -I rtl/common $RTL --top npu_gemm_cu -GN=$N --split -o "$B/fsm_new" --json "$B/fsm.json" > "$B/fsm.txt"
+for f in "$B"/fsm_new/fsm_*.sv; do [ -e "$f" ] || continue; cmp -s "$f" "$B/${f##*/}" || cp "$f" "$B/"; done   # 內容沒變不覆寫 (RESUME 時不觸發重建)
 export UVM_B="$B" UVM_N="$N" UVM_NS="$NS" UVM_NC="$NC" \
   UVM_SRC="$RTL dv/npu/npu_mma_sva.sv dv/npu/npu_gemm_cu_sva.sv $B/fsm_npu_mma.sv $B/fsm_npu_gemm_cu.sv dv/uvm/gemm_cu/gemm_cu_top.vlt dv/uvm/gemm_cu/gemm_cu_top.sv"
 fail=0
@@ -25,6 +26,11 @@ class V(Verilator):
     # runner 預設 --public-flat-rw 讓全設計 public: npu_mma 列級 ICG 的衍生時脈會與 clk 上的正反器競爭
     # (SVA a_fl_diag 失敗)。改由 gemm_cu_top.vlt 只公開頂層。
     def _build_command(self):
+        from pathlib import Path
+        from cocotb_tools.runner import outdated
+        exe = Path(self.build_dir) / self.hdl_toplevel
+        if os.environ.get('RESUME') == '1' and exe.exists() and not outdated(exe, [s.value for s in self._sources + self._verilog_sources]):
+            return []                                  # RESUME: 原始碼沒有比執行檔新就不重建 (runner 的 Verilator 一律重建)
         cmds = super()._build_command()
         cmds[0] = [a for a in cmds[0] if a != '--public-flat-rw']
         return cmds

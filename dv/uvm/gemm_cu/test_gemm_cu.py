@@ -277,7 +277,7 @@ class Planner:
             nt = self.ur(2, self.NTM)
             while True:
                 al = (k * n + 63) // 64
-                if al + nt * (al + 3) + nt * (self.cl + 2) <= self.sl - 3:
+                if whole or al + nt * (al + 3) + nt * (self.cl + 2) <= self.sl - 3:   # 長命令用整個記憶體 (不受 slot 大小限制)
                     break
                 if nt > 2:
                     nt -= 1
@@ -298,8 +298,8 @@ class Planner:
             r.shuffle(perm)
             ra, rb, rc = (p * self.rs for p in perm)
             a = ra + self.ur(0, self.rs - 2 - al)
-            b = rb + self.ur(0, self.rs - 2 - al)
-            c = rc + self.ur(0, self.rs - 3 - self.cl)
+            b = rb + self.ur(0, self.rs - 2 - al - (nt - 1) * bts)   # 多 tile: 所有 B tile 都在 B 區內
+            c = rc + self.ur(0, self.rs - 3 - self.cl - (nt - 1) * cts)
             s, os_ = rc + self.rs - 1, rc + self.rs - 2
             self.stat['long'] += 1
         elif mt:
