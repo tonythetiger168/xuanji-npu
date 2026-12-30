@@ -21,7 +21,7 @@
 //=============================================================================
 `include "npu_fp_ref.svh"
 module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB = 4, parameter int DEPTH = 1024,
-                    parameter int OUT = 32, parameter int NDC = 2);
+                    parameter int OUT = 32, parameter int NDC = 2, parameter int NXP = 1);
   import npu_pkg::*;
   localparam int QD = 8;                                  // 與 orca_npu_ss 預設一致
   localparam int LINES = NB * DEPTH, SPL = 64 / N, CL = (4 * N * N + 63) / 64;
@@ -38,14 +38,15 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
   npu_tile_cmd_t cmd = '0;
   logic cpl_valid, cpl_ready = 1'b0, irq, busy, vec_err;
   logic [7:0] cpl_id;
-  logic m_rd_req, m_rd_gnt = 1'b0, m_rd_rvalid = 1'b0, m_wr_req, m_wr_gnt = 1'b0;
-  logic [31:0] m_rd_addr, m_wr_addr;
-  logic [511:0] m_rd_rdata = '0, m_wr_data;
+  // 外部記憶體埠 (NXP 組, v6.3.17; 各組的讀回應依該組的請求順序, 共用同一個外部記憶體)
+  logic [NXP-1:0] m_rd_req, m_rd_gnt = '0, m_rd_rvalid = '0, m_wr_req, m_wr_gnt = '0;
+  logic [NXP-1:0][31:0] m_rd_addr, m_wr_addr;
+  logic [NXP-1:0][511:0] m_rd_rdata = '0, m_wr_data;
   logic perf_wr = 1'b0;
   logic [47:0] perf_wdata_busy = '0, perf_wdata_steps = '0, perf_busy, perf_steps;
   always #5 clk = ~clk;
 
-  orca_npu_ss #(.N(N), .NCU(NCU), .NB(NB), .DEPTH(DEPTH), .QD(QD), .OUT(OUT), .NDC(NDC),
+  orca_npu_ss #(.N(N), .NCU(NCU), .NB(NB), .DEPTH(DEPTH), .QD(QD), .OUT(OUT), .NDC(NDC), .NXP(NXP),
                 .KV_NP(KV_NP), .KV_NSEQ(KV_NSEQ), .KV_NSLOT(KV_NSLOT), .KV_RW(KV_RW),
                 .MOE_NEXP(MOE_NEXP), .MOE_PW(MOE_PW), .MOE_TW(MOE_TW)) dut (.*);
 
@@ -651,34 +652,44 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
   int p_cmd = 80, p_cpl = 80, p_rgnt = 80, p_wgnt = 80, p_rv = 80, rlat = 4;
   int p_out = 0, outage = 0;                              // 外部記憶體整段停擺: 每拍以 p_out/10000 機率開始, 長 100..1500 拍
   typedef struct { logic [511:0] d; longint t; } rsp_t;
-  rsp_t rq [$];
-  longint cyc = 0, last_t = 0;
+  longint cyc = 0;
   int fix_lat = -1;                      // +perf_dma: 固定讀取延遲
   longint cpl_cyc [int];                 // id -> 完成拍
   bit in_batch = 0;
 
+  // 外部記憶體: 每組埠一個模型 (grant → 依序回應, 延遲 0..rlat, 回應之間可間斷; 寫在 grant 拍完成); 停擺 (outage) 全部埠共用
+  for (genvar x = 0; x < NXP; x++) begin : g_mem
+    rsp_t rq [$];
+    longint last_t = 0;
+    always @(posedge clk) begin
+      if (!rst_n) begin
+        m_rd_gnt[x] <= 1'b0; m_wr_gnt[x] <= 1'b0; m_rd_rvalid[x] <= 1'b0;
+        rq.delete();
+      end else begin
+        if (m_rd_req[x] && m_rd_gnt[x]) begin
+          automatic longint t = cyc + longint'(fix_lat >= 0 ? fix_lat : ur(0, rlat));
+          if (t <= last_t) t = last_t + 1;
+          last_t = t;
+          rq.push_back('{erd(m_rd_addr[x]), t});
+        end
+        if (outage > 0) begin m_rd_rvalid[x] <= 1'b0; m_rd_rdata[x] <= {16{$urandom()}}; end
+        else if (rq.size() != 0 && rq[0].t <= cyc && rnd(p_rv)) begin m_rd_rvalid[x] <= 1'b1; m_rd_rdata[x] <= rq.pop_front().d; end
+        else begin m_rd_rvalid[x] <= 1'b0; m_rd_rdata[x] <= {16{$urandom()}}; end
+        m_rd_gnt[x] <= rnd(p_rgnt) && outage == 0;
+        if (m_wr_req[x] && m_wr_gnt[x]) emem[m_wr_addr[x]] = m_wr_data[x];
+        m_wr_gnt[x] <= rnd(p_wgnt) && outage == 0;
+      end
+    end
+  end
+
   always @(posedge clk) begin
     cyc++;
     if (!rst_n) begin
-      cmd_valid <= 1'b0; cpl_ready <= 1'b0; m_rd_gnt <= 1'b0; m_wr_gnt <= 1'b0; m_rd_rvalid <= 1'b0;
-      rq.delete(); outage = 0;
+      cmd_valid <= 1'b0; cpl_ready <= 1'b0;
+      outage = 0;
     end else begin
-      // 外部讀: grant → 依序回應 (延遲 0..rlat, 回應之間可間斷)
-      if (m_rd_req && m_rd_gnt) begin
-        automatic longint t = cyc + longint'(fix_lat >= 0 ? fix_lat : ur(0, rlat));
-        if (t <= last_t) t = last_t + 1;
-        last_t = t;
-        rq.push_back('{erd(m_rd_addr), t});
-      end
       if (outage > 0) outage--;
       else if (fix_lat < 0 && p_out != 0 && ur(0, 9999) < p_out) outage = ur(100, 1500);
-      if (outage > 0) begin m_rd_rvalid <= 1'b0; m_rd_rdata <= {16{$urandom()}}; end
-      else if (rq.size() != 0 && rq[0].t <= cyc && rnd(p_rv)) begin m_rd_rvalid <= 1'b1; m_rd_rdata <= rq.pop_front().d; end
-      else begin m_rd_rvalid <= 1'b0; m_rd_rdata <= {16{$urandom()}}; end
-      m_rd_gnt <= rnd(p_rgnt) && outage == 0;
-      // 外部寫: grant 拍完成
-      if (m_wr_req && m_wr_gnt) emem[m_wr_addr] = m_wr_data;
-      m_wr_gnt <= rnd(p_wgnt) && outage == 0;
       // 命令
       if (cmd_valid && cmd_ready) pidx++;
       if (cmd_valid && !cmd_ready) ;                       // 保持
@@ -706,7 +717,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
   longint last_prog = 0;
   int ncpl_q = 0, pidx_q = 0;
   always @(posedge clk) begin
-    if (ncpl != ncpl_q || pidx != pidx_q || !in_batch || (m_rd_req && m_rd_gnt) || (m_wr_req && m_wr_gnt)) begin
+    if (ncpl != ncpl_q || pidx != pidx_q || !in_batch || ((m_rd_req & m_rd_gnt) != '0) || ((m_wr_req & m_wr_gnt) != '0)) begin
       ncpl_q = ncpl; pidx_q = pidx; last_prog = cyc;
     end
     else if (cyc - last_prog > 200_000) begin
@@ -909,6 +920,39 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     t_ld = cpl_cyc[1] - t0; t_dec = cpl_cyc[3] - cpl_cyc[1]; t_st = cpl_cyc[2] - cpl_cyc[3];
     $display("PERFDMA: OUT=%0d read_latency=%0d LD %0d lines %0d cycles (%.3f line/cycle)  ST %0d lines %0d cycles (%.3f line/cycle)  LD-MXFP4 %0d->%0d lines %0d cycles (%.3f L2 line/cycle)",
              OUT, fix_lat, 2048, t_ld, 2048.0 / real'(t_ld), 2048, t_st, 2048.0 / real'(t_st), 1024, 2048, t_dec, 2048.0 / real'(t_dec));
+  endtask
+
+  // +perf_mc: 外部埠全速、固定讀取延遲 L 時, NDC 個 DMA 通道同時 LD 的總吞吐量 (外部 line/拍; v6.3.17 外部埠加寬):
+  //   每個通道 LINES / NDC 個 line (L2 不重疊), 然後 (wt) 每個通道同時 ST 回不同的外部區域。NXP = 1 時上限 1 line/拍,
+  //   NXP = NDC 時上限 NDC line/拍 (L2 bank 衝突與 OUT / (L + 3) 另計)。
+  task automatic perf_mc();
+    npu_tile_cmd_t c;
+    longint t0, t_ld, t_st;
+    int nl = LINES / NDC;
+    if (nl > 65535) nl = 65535;
+    p_cmd = 100; p_cpl = 100; p_rgnt = 100; p_wgnt = 100; p_rv = 100; test_en = 0;
+    prog.delete(); prog_pos.delete(); cpl_pos.delete(); cpl_cyc.delete(); pidx = 0; ncpl = 0;
+    for (int ch = 0; ch < 2 * NDC; ch++) begin
+      c = '0; c.id = 8'(ch + 1); c.k = 16'(nl); c.a = 26'((ch % NDC) * nl);
+      c.op = (ch < NDC) ? NPU_OP_DMA_LD : NPU_OP_DMA_ST;
+      c.ext = (ch < NDC) ? 32'h1000_0000 + 32'(ch) * 32'h0010_0000 : 32'h2000_0000 + 32'(ch) * 32'h0010_0000;
+      c.wt = (ch == NDC);                                 // ST 組等全部 LD 完成
+      prog.push_back(c); prog_pos[ch + 1] = ch; ref_exec(c);
+    end
+    @(posedge clk); t0 = cyc; in_batch = 1;
+    while (ncpl != 2 * NDC) @(posedge clk);
+    in_batch = 0;
+    for (int w = 0; busy && w < 1000; w++) @(posedge clk);
+    check_state();
+    t_ld = 0; t_st = 0;
+    for (int ch = 0; ch < NDC; ch++) if (cpl_cyc[ch + 1] - t0 > t_ld) t_ld = cpl_cyc[ch + 1] - t0;
+    for (int ch = NDC; ch < 2 * NDC; ch++) if (cpl_cyc[ch + 1] - t0 - t_ld > t_st) t_st = cpl_cyc[ch + 1] - t0 - t_ld;
+    $display("PERFMC: NDC=%0d NXP=%0d OUT=%0d read_latency=%0d LD %0d lines %0d cycles (%.3f line/cycle)  ST %0d lines %0d cycles (%.3f line/cycle)",
+             NDC, NXP, OUT, fix_lat, NDC * nl, t_ld, real'(NDC * nl) / real'(t_ld), NDC * nl, t_st, real'(NDC * nl) / real'(t_st));
+    // 多埠時總吞吐量必須超過單埠上限 (1 line/拍), 否則埠沒有真的並行
+    if (NXP == NDC && NDC > 1 && OUT >= fix_lat + 3 && real'(NDC * nl) / real'(t_ld) <= 1.0) begin
+      $display("ERROR: PERFMC LD throughput %.3f <= 1 line/cycle with %0d ports", real'(NDC * nl) / real'(t_ld), NXP); n_err++;
+    end
   endtask
 
   // directed: 完成輸出回壓期間填滿所有槽 (npu_core 佇列 + 每個 CU + 其輸出暫存 + tile 輸出暫存, 再加 DMA 與 NOP),
@@ -1224,21 +1268,22 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
   task automatic cpl_all();
     npu_tile_cmd_t c, c0;
     fp_t f;
-    int nr;
+    int nr, ib;
     n_batch++;
     nr = 6 * NDC;
+    ib = (240 + nr <= 256) ? 240 : 256 - nr;              // id 基底: id 為 8 bit (NDC = 4 時 240 + 24 會環繞)
     p_cmd = 100; p_cpl = 0; p_rgnt = 100; p_wgnt = 100; p_rv = 100; fix_lat = -1; rlat = 2; test_en = 0;
     prog.delete(); prog_pos.delete(); cpl_pos.delete(); pidx = 0; ncpl = 0;
     acc_clear();
     for (int t = 0; t < nr; t++) begin
-      c0 = '0; c0.id = 8'(240 + t); c0.op = NPU_OP_DMA_LD; c0.k = 16'd4;
+      c0 = '0; c0.id = 8'(ib + t); c0.op = NPU_OP_DMA_LD; c0.k = 16'd4;
       for (int r = 0; r < 20; r++) begin                    // 不等待 (wt = 0): 與前面的命令衝突時換位址重抽
         c = c0; c.ext = pick_ext(); c.a = pick_l2(dma_l2n(c));
         f = footprint(c);
         if (!conflicts(f)) break;
       end
       c = mk_cmd(c, 0);
-      prog_pos[240 + t] = prog.size(); prog.push_back(c); ref_exec(c);
+      prog_pos[ib + t] = prog.size(); prog.push_back(c); ref_exec(c);
     end
     in_batch = 1;
     for (int w = 0; ncpl != prog.size(); w++) begin
@@ -1276,6 +1321,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     end
     cdv = $test$plusargs("cdv");
     if ($value$plusargs("perf_dma=%d", fix_lat)) perf_dma();
+    else if ($value$plusargs("perf_mc=%d", fix_lat)) perf_mc();
     else if (cdv) begin                                    // 跑到端到端 coverage 全部命中 (最多 nb 個 batch) 再多跑 5 個
       int extra = 5;
       for (int b = 0; b < int'(nb) && extra > 0; b++) begin

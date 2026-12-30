@@ -4,7 +4,7 @@
 // 全部產品 = 同一份 npu_core RTL 的不同參數 (見 docs/npu.md)。
 //   每顆 die 峰值 INT8 = N² × NCU MAC/拍 × 2 op × 1 GHz; 產品峰值 = 每 die × dies。
 //   dies > 1 的產品需要 SoC 端的多 die 分派 (xuanji-core rtl/soc), 本 repo 只描述每顆 die 的 NPU。
-//   NCU 上限 61: orca_npu_ss 的命令 ID 為 8 bit, 在途上限 OC_MAX = 4·NCU + 10 須 <= 255。
+//   NCU 上限 61: orca_npu_ss 的命令 ID 為 8 bit, 在途上限 OC_MAX = 4·NCU + NDC + 8 須 <= 255 (NDC = 2 時)。
 //
 //   名稱       取代 (舊 ORCA 代號)            N   NCU  NB  dies  每 die TOPS  產品 TOPS
 //   NPU-0      (X1-Nano, CI 小組態)           4    1    2    1      0.03        0.03

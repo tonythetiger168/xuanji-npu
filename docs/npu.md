@@ -9,7 +9,7 @@
 | 名稱 | 取代 | 每 die: 陣列 × CU | 每 die MAC/拍 | dies | 每 die TOPS | 產品 TOPS | 驗證狀態 |
 |:--|:--|:--|--:|--:|--:|--:|:--|
 | NPU-0 | 原 X1-Nano (CI 小組態) | 4×4 × 1 | 16 | 1 | 0.03 | 0.03 | CI 100% coverage + mutation |
-| NPU-1 | Kestrel v5.0 (取代 X1) | 8×8 × 8 | 512 | 1 | 1.0 | 1.0 | CI 100% coverage + mutation (新組態, 待 CI 量測) |
+| NPU-1 | Kestrel v5.0 (取代 X1) | 8×8 × 8 | 512 | 1 | 1.0 | 1.0 | CI 100% coverage + mutation (2026-12-06 CI 通過) |
 | NPU-4 | Falcon v5.1 (= 原 X1-Pro) | 16×16 × 8 | 2 048 | 1 | 4.1 | 4.1 | CI 100% coverage + mutation |
 | NPU-8 | Hawk v5.2 | 16×16 × 16 | 4 096 | 1 | 8.2 | 8.2 | 只有參數, 未跑 |
 | NPU-12 | Phoenix-E v6.1 | 16×16 × 24 | 6 144 | 1 | 12.3 | 12.3 | 只有參數, 未跑 |
@@ -22,7 +22,7 @@
 | NPU-2000 | Garuda v7.2 | 32×32 × 61 | 62 464 | 16 | 124.9 | 1 999 | 需多 die |
 
 限制:
-- 每 die 的 CU 數上限 61: `orca_npu_ss` 的命令 ID 為 8 bit, 在途上限 OC_MAX = 4·NCU + 10 須 <= 255 (超過時 elaboration 報錯)。
+- 每 die 的 CU 數上限 61: `orca_npu_ss` 的命令 ID 為 8 bit, 在途上限 OC_MAX = 4·NCU + NDC + 8 須 <= 255 (NDC = 2 時) (超過時 elaboration 報錯)。
   NPU-2000 因此用 61 個 CU (1 999 TOPS); 要更多需加寬命令 ID。
 - 多 die 從 NPU-200 開始, 全部共用同一顆運算 die (N=32、實體 61 個 CU), 依啟用的 CU 數分級; 表中「每 die」是啟用的 CU。
   NPU-256 / NPU-512 在 1 GHz 下略低於名稱 (250 / 500 TOPS), 提高時脈或改名待定。
@@ -170,6 +170,15 @@ npu_core 加上命令前端與 DMA, 成為可以直接下命令的子系統 (由
   形式: `npu_rr_lock` (NM = 3: one-hot、只選請求者、鎖定、確切 round-robin、每個主端最多等 NM − 1 次) 與 `npu_dma_mc`
   (通道為替身; 命令分派、四個埠的位址 / 資料屬於得主、任選一個外部讀取追蹤其回應送回發出者、完成 id) 皆 k-induction 證明;
   `orca_npu_ss` 的形式以 npu_dma_mc 替身 (最多 NDC 個未回報命令) 重新證明。subsystem SVA 另外掛在每個通道與 npu_dma_mc 上。
+- **外部埠加寬** (v6.3.17, orca_npu_ss / orca_npu_ss_apb 的參數 `NXP`): `NXP = 1` (預設, 所有產品組態) 時同上, 所有 DMA 通道共用
+  一組外部埠 (64 B/拍, 1 GHz 下 64 GB/s)。`NXP = NDC` 時每個 DMA 通道各有**一組外部記憶體埠**與**一條自己的 L2 路徑**
+  (`npu_core` 的參數 `NH` 個 host 埠, 各為 L2 xbar 的一個主端), 沒有埠仲裁與 tag FIFO; 總頻寬 NDC × 64 B/拍
+  (例: NDC = NXP = 4 時 1 GHz 256 GB/s、1.25 GHz 320 GB/s, 為多 die 計算 die 的 LPDDR5X 頻寬而設)。
+  埠 0 仍與向量引擎 / LLM 引擎經仲裁共用 host 埠 0; 埠 j >= 1 只屬於 DMA 通道 j。外部埠 m_* 變成 `[NXP-1:0]` 陣列,
+  每組的讀回應依該組的請求順序 (各組互相獨立); NXP = 1 時位元寬度與 v6.3.16 相同。L2 寫入改由多個主端同時進行,
+  順序規則不變 (同時執行的 DMA 區域須不重疊)。
+  驗證: 新組態 `npu1mp` (NPU-1 + NDC = NXP = 4) 跑 subsystem CRV / coverage / mutation; `+perf_mc=L` 量測所有通道同時 LD / ST 的
+  總吞吐量, NXP = NDC 時要求 > 1 line/拍 (否則判定埠沒有真的並行)。
 - **低功耗**: 每個 DMA 通道閒置時停止時脈 (ICG); 向量引擎閒置時停止取指 / 控制的時脈, 每個向量暫存器各有 ICG; npu_core 內每個 CU、每列另有 ICG。
 
 ### NPU Subsystem 驗證

@@ -4,7 +4,7 @@ module npu_core_sva #(parameter int NCU = 4, parameter int QD = 4) (
   input logic clk, rst_n, test_en,
   input logic cmd_valid, cmd_ready, cpl_valid, cpl_ready, busy,
   input logic [7:0] cpl_id,
-  input logic h_rd_req, h_rd_gnt, h_wr_req, h_wr_gnt,
+  input logic h_rd_req, h_rd_gnt, h_wr_req, h_wr_gnt,   // 任一 host 埠 (NH > 1 時取 OR)
   input logic [$clog2(QD):0] q_cnt,
   input logic [NCU-1:0] cu_ready, cu_busy, cu_idle, cu_done, cu_dack, cu_v, cu_free, cpl_pend, cu_en, cu_feed,
   input logic [NCU-1:0] rd_req, wr_req           // CU 的讀取請求 (任一埠, cu_rd) / 寫入請求 (低 NCU 位)
@@ -52,5 +52,5 @@ endmodule
 
 bind npu_core npu_core_sva #(.NCU(NCU), .QD(QD)) u_sva (
   .clk, .rst_n, .test_en, .cmd_valid, .cmd_ready, .cpl_valid, .cpl_ready, .busy, .cpl_id,
-  .h_rd_req, .h_rd_gnt, .h_wr_req, .h_wr_gnt, .q_cnt, .cu_ready, .cu_busy, .cu_idle, .cu_done, .cu_dack, .cu_v, .cu_free, .cpl_pend, .cu_en, .cu_feed,
+  .h_rd_req(|h_rd_req), .h_rd_gnt(|h_rd_gnt), .h_wr_req(|h_wr_req), .h_wr_gnt(|h_wr_gnt), .q_cnt, .cu_ready, .cu_busy, .cu_idle, .cu_done, .cu_dack, .cu_v, .cu_free, .cpl_pend, .cu_en, .cu_feed,
   .rd_req(cu_rd), .wr_req(wr_req[NCU-1:0]));

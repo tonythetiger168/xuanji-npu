@@ -13,21 +13,24 @@ module clock_gate (input logic clk, en, test_en, output logic clk_out);
   assign clk_out = clk;
 endmodule
 
-module npu_core #(parameter int N = 8, NCU = 4, NB = 4, DEPTH = 1024, QD = 4) (
+module npu_core #(parameter int N = 8, NCU = 4, NB = 4, DEPTH = 1024, QD = 4, NH = 1) (
   input  logic clk, rst_n, test_en,
   input  logic cmd_valid, output logic cmd_ready, input logic [7:0] cmd_id,
   input  logic [25:0] cmd_a_line, cmd_b_line, cmd_c_line, input logic [15:0] cmd_k,
   input  logic cmd_a_signed, cmd_b_signed,
   input  logic cmd_acc, cmd_mx, input logic [25:0] cmd_s_line, input logic cmd_fp, cmd_bf,
   output logic cpl_valid, input logic cpl_ready, output logic [7:0] cpl_id,
-  input  logic h_rd_req, input logic [25:0] h_rd_line, output logic h_rd_gnt, output logic [511:0] h_rd_data,
-  input  logic h_wr_req, input logic [25:0] h_wr_line, input logic [511:0] h_wr_data, output logic h_wr_gnt,
+  input  logic [NH-1:0] h_rd_req, input logic [NH-1:0][25:0] h_rd_line, output logic [NH-1:0] h_rd_gnt,
+  output logic [NH-1:0][511:0] h_rd_data,
+  input  logic [NH-1:0] h_wr_req, input logic [NH-1:0][25:0] h_wr_line, input logic [NH-1:0][511:0] h_wr_data,
+  output logic [NH-1:0] h_wr_gnt,
   output logic busy,
   input  logic perf_wr, input logic [47:0] perf_wdata_busy, perf_wdata_steps,
   output logic [47:0] perf_busy, perf_steps
 );
   localparam int CAP = QD + 4 * NCU + 1;
-  (* anyseq *) logic rdy_any, cv_any, rg_any, wg_any;
+  (* anyseq *) logic rdy_any, cv_any;
+  (* anyseq *) logic [NH-1:0] rg_any, wg_any;
   (* anyseq *) logic [7:0] id_any;
   logic [7:0] p;
   assign cmd_ready = rdy_any && (p < 8'(CAP));
@@ -46,18 +49,21 @@ module npu_core #(parameter int N = 8, NCU = 4, NB = 4, DEPTH = 1024, QD = 4) (
     end
 endmodule
 
-module npu_dma_mc #(parameter int NDC = 2, OUT = 8, DW = 512) (
+module npu_dma_mc #(parameter int NDC = 2, OUT = 8, DW = 512, NP = 1) (
   input  logic clk, rst_n, test_en,
   input  logic cmd_valid, output logic cmd_ready, input logic [7:0] cmd_id, input logic cmd_st, input logic [1:0] cmd_fmt,
   input  logic [31:0] cmd_ext, input logic [25:0] cmd_l2, input logic [15:0] cmd_n,
   input  logic [15:0] cmd_cols, input logic [25:0] cmd_stride, input logic cmd_ind, input logic [25:0] cmd_list,
   output logic cpl_valid, input logic cpl_ready, output logic [7:0] cpl_id,
   output logic busy,
-  output logic h_rd_req, output logic [25:0] h_rd_line, input logic h_rd_gnt, input logic [DW-1:0] h_rd_data,
-  output logic h_wr_req, output logic [25:0] h_wr_line, output logic [DW-1:0] h_wr_data, input logic h_wr_gnt,
-  output logic m_rd_req, output logic [31:0] m_rd_addr, input logic m_rd_gnt, input logic m_rd_rvalid,
-  input  logic [DW-1:0] m_rd_rdata,
-  output logic m_wr_req, output logic [31:0] m_wr_addr, output logic [DW-1:0] m_wr_data, input logic m_wr_gnt
+  output logic [NP-1:0] h_rd_req, output logic [NP-1:0][25:0] h_rd_line, input logic [NP-1:0] h_rd_gnt,
+  input  logic [NP-1:0][DW-1:0] h_rd_data,
+  output logic [NP-1:0] h_wr_req, output logic [NP-1:0][25:0] h_wr_line, output logic [NP-1:0][DW-1:0] h_wr_data,
+  input  logic [NP-1:0] h_wr_gnt,
+  output logic [NP-1:0] m_rd_req, output logic [NP-1:0][31:0] m_rd_addr, input logic [NP-1:0] m_rd_gnt,
+  input  logic [NP-1:0] m_rd_rvalid, input logic [NP-1:0][DW-1:0] m_rd_rdata,
+  output logic [NP-1:0] m_wr_req, output logic [NP-1:0][31:0] m_wr_addr, output logic [NP-1:0][DW-1:0] m_wr_data,
+  input  logic [NP-1:0] m_wr_gnt
 );
   // 未回報命令 p <= NDC; 其中 q 個已完成待回報 (cpl_valid = q > 0, id 任意); 其餘執行中 (busy)
   (* anyseq *) logic rdy_any, done_any;
