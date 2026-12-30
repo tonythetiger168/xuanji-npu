@@ -502,8 +502,10 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     foreach (f.er[i])  if (acc_ew.exists(f.er[i])) return 1;
     return 0;
   endfunction
+  bit bt_l2 [LINES];                      // 本批次任何命令讀寫過的 L2 line (後門描述子不得放在這裡)
   function automatic void acc_add(fp_t f);
-    foreach (f.l2w[i]) acc_l2w[f.l2w[i]] = 1;
+    foreach (f.l2w[i]) begin acc_l2w[f.l2w[i]] = 1; bt_l2[f.l2w[i]] = 1; end
+    foreach (f.l2r[i]) bt_l2[f.l2r[i]] = 1;
     foreach (f.l2r[i]) acc_l2r[f.l2r[i]] = 1;
     foreach (f.ew[i])  acc_ew[f.ew[i]] = 1;
     foreach (f.er[i])  acc_er[f.er[i]] = 1;
@@ -668,8 +670,11 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
   // 多半是 XGEMM (nt 0..5、B tile 位移含 0 與重疊、scratchpad 隨機); 偶爾 XDMA / 未知 xop / K = 0 / cv = 1 (→ NOP)。
   // C tile 與 A、所有 B tile、比例 line 不重疊 (同一命令內的 tile 依序寫回, 但下一個 tile 的 A / B 讀取與前一個的寫回重疊)
   int unsigned x_ext = 32'hEE00_0000;
-  int x_dir = 0;                        // > 0: 定向 XCMD (每次減 1), 依 x_dir % 4: 轉置列數不是 N 的倍數 / 總 line 數過大 / 合法轉置 / 多 tile XGEMM
-  function automatic void gen_xcmd(logic [7:0] id0, logic [7:0] id1, int p_wt, output npu_tile_cmd_t c0, output npu_tile_cmd_t c1);
+  bit x_dfull = 0;                      // 1: 只產生 XDMA, 描述子走後門 (前面先放 NDC 個長 DMA_LD: 「描述子到了但 DMA 通道全忙」)
+  bit x_gonly = 0;                      // 1: 只產生 XGEMM, 描述子盡量走後門 (GEMM 突發中插入, 涵蓋「描述子到了但 npu_core 佇列滿」)
+  int x_dir = 0;                        // > 0: 定向 XCMD (每次減 1), 依 x_dir % 4: 不合法轉置 (列數不是 N 的倍數; x_dir = 4 為元素大小 3) / 總 line 數過大 / 合法轉置 / 多 tile XGEMM
+  int bd_line [$]; logic [511:0] bd_data [$];   // 後門描述子: 批次開始前寫進 DUT 的 L2
+  function automatic void gen_xcmd(logic [7:0] id0, logic [7:0] id1, int p_wt, output npu_tile_cmd_t c0, output npu_tile_cmd_t c1, output bit bd);
     logic [511:0] d;
     logic [25:0] pl;
     int k, al, nt, bts, cts, nb;
@@ -682,7 +687,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     cts = CL + ur(0, 2);
     d[7:0] = rnd(88) ? 8'd0 : rnd(50) ? 8'd1 : 8'(ur(2, 255));
     d[31:16] = 16'(k); d[15] = rnd(15);
-    if (x_dir > 0 && x_dir % 4 == 3) begin d[7:0] = 8'd0; d[15] = 1'b0; end
+    if ((x_dir > 0 && x_dir % 4 == 3) || x_gonly) begin d[7:0] = 8'd0; d[15] = 1'b0; end
     d[160 +: 32] = {16'($urandom()), 16'(nt)}; d[192 +: 32] = {6'($urandom()), 26'(bts)}; d[224 +: 32] = {6'($urandom()), 26'(cts)};
     nb = ((nt == 0) ? 1 : nt);
     d[32 +: 26] = pick_l2(al); d[64 +: 26] = rnd(10) ? d[32 +: 26] : pick_l2(al + (nb - 1) * bts);
@@ -718,35 +723,62 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     end
     // XDMA (約 40%): 3D 或轉置; 偶爾不合法 (總 line 數 > 65535、轉置的 n1 不是 N 的倍數 / 解碼) → NOP
     if (x_dir > 0 && x_dir % 4 == 3) x_dir--;
-    else if (x_dir > 0 || rnd(40)) begin
+    else if (!x_gonly && (x_dir > 0 || x_dfull || rnd(40))) begin
       int n0, n1, n2, m;
       bit st, tr;
       logic [31:0] eb;
-      st = rnd(45); tr = rnd(35); if (x_dir > 0) tr = (x_dir % 4 != 1);
+      bit xlong, xl13;
+      xlong = (x_dir == 13 || x_dir == 9); xl13 = (x_dir == 13);           // 定向長 XDMA LD: n0 > 4096 (13) / n1 > 64 (9), 計數器高位元
+      st = rnd(45); tr = rnd(35); if (x_dir > 0) begin tr = (x_dir % 4 != 1); if (tr) st = (x_dir % 8 == 2); end if (xlong) begin st = 0; tr = 0; end
       n0 = rnd(20) ? 1 : ur(1, 4); n2 = tr ? (rnd(90) ? 1 : 2) : (rnd(40) ? 1 : ur(2, 3)); if (x_dir > 0) n2 = 1;
-      n1 = tr ? (rnd(90) ? N * ur(1, 2) : N + 1) : ur(1, 5); if (x_dir > 0 && tr) n1 = (x_dir % 4 == 0) ? N * ur(1, 2) + ur(1, N - 1) : N;
+      n1 = tr ? (rnd(90) ? N * ur(1, 2) : N + 1) : ur(1, 5); if (x_dir > 0 && tr) n1 = (x_dir % 4 == 0 && x_dir != 4) ? N * ur(1, 2) + ur(1, N - 1) : N;
       d = {16{$urandom()}};
       d[7:0] = 8'd1; d[8] = st; d[10:9] = (!st && rnd(40)) ? 2'(ur(1, 3)) : 2'd0; if (tr) d[10:9] = rnd(92) ? 2'(ur(0, 2)) : 2'd3;
       d[11] = tr; m = (d[10:9] != 0 && !st && !tr) ? 2 : 1;
       d[96 +: 16] = (n0 == 1 && rnd(50)) ? 16'd0 : 16'(n0); d[112 +: 16] = (n1 == 1 && rnd(50)) ? 16'd0 : 16'(n1);
       d[160 +: 32] = {16'($urandom()), (n2 == 1 && rnd(50)) ? 16'd0 : 16'(n2)};
-      if (rnd(4) || (x_dir > 0 && x_dir % 4 == 1)) begin d[96 +: 16] = 16'(ur(300, 2000)); d[112 +: 16] = 16'(ur(300, 2000)); end   // 總 line 數過大 → NOP
-      if (x_dir > 0 && tr) d[10:9] = 2'(x_dir % 3);          // 定向轉置: 元素 1 / 2 / 4 byte 都有
+      if (rnd(4) || (x_dir > 0 && x_dir % 4 == 1 && !xlong)) begin d[96 +: 16] = 16'(ur(300, 2000)); d[112 +: 16] = 16'(ur(300, 2000));
+        case (ur(0, 3)) 0: d[160 +: 16] = 16'($urandom()); 1: begin d[96 +: 32] = '1; d[160 +: 16] = '1; end default: ; endcase   // n2 / 乘積高位元
+      end   // 總 line 數過大 → NOP
+      if (x_dir > 0 && tr) d[10:9] = (x_dir == 4) ? 2'd3 : 2'(x_dir % 3);   // 定向轉置: 元素 1 / 2 / 4 byte (LD / ST), x_dir = 4: 元素大小 3 (NOP)
       if (x_dir > 0) x_dir--;
       case (ur(0, 4)) 0: d[128 +: 32] = 32'(n0); 1: d[128 +: 32] = 32'(ur(0, n0)); 2: d[128 +: 32] = 32'd0; default: d[128 +: 32] = 32'(n0 + ur(1, 8)); endcase
       d[192 +: 32] = rnd(20) ? 32'(ur(0, 3)) : 32'(n1) * d[128 +: 32] + 32'(ur(0, 9));
       d[224 +: 32] = {6'($urandom()), rnd(40) ? 26'd0 : rnd(15) ? 26'(ur(1, n0 * m)) : 26'(n0 * m + ur(0, 5))};
       d[256 +: 32] = {6'($urandom()), rnd(40) ? 26'd0 : 26'(n1 * (n0 * m + 5) + ur(0, 7))};
+      // 寬欄位: L2 列距偶爾 32..127 (n2 = 1); L2 列距 / 面距偶爾加 LINES 的倍數 (同餘, 位置不變, 只動高位元);
+      // LD 的外部列距 / 面距偶爾帶高位元 (只讀外部, 任何位址都可)
+      if (!tr && n2 == 1 && rnd(15)) d[224 +: 26] = 26'(ur(16, 127));
+      if (!tr && n2 == 1 && n0 == 1 && m == 1 && rnd(10)) begin               // L2 列距 128..LINES-1 (每列 1 line, 不重疊)
+        d[224 +: 26] = 26'(ur(128, LINES - 1)); if (d[224 + 0 +: 8] == 8'd0) d[224] = 1'b1;
+      end
+      if (rnd(25)) begin
+        if (d[224 +: 26] != 0) d[224 +: 26] = d[224 +: 26] + 26'(LINES) * 26'(ur(1, 65535));
+        if (d[256 +: 26] != 0) d[256 +: 26] = d[256 +: 26] + 26'(LINES) * 26'(ur(1, 65535));
+      end
+      if (!st && rnd(25)) begin d[128 +: 32] = d[128 +: 32] + ($urandom() & 32'hFFFF_FF80); d[192 +: 32] = d[192 +: 32] + ($urandom() & 32'hFFFF_FF80); end
+      if (xlong) begin
+        d[10:9] = 2'd0; d[160 +: 16] = 16'd1;
+        if (xl13) begin d[96 +: 16] = 16'(ur(4097, 4300)); d[112 +: 16] = 16'd1; end
+        else begin d[96 +: 16] = 16'(ur(1, 2)); d[112 +: 16] = 16'(ur(65, 200)); d[224 +: 26] = '0; end
+      end
       eb = pick_ext(); if (eb >= 32'hDF00_0000 && eb < 32'hE000_0000) eb = eb - 32'h0100_0000;
       d[64 +: 32] = eb;
       d[32 +: 26] = pick_l2(n2 * n1 * (n0 * m + 12) + 16);
     end
-    rext[x_ext] = d; emem[x_ext] = d;
     pl = pick_l2(1);
-    c0 = '0; c0.id = id0; c0.op = NPU_OP_DMA_LD; c0.k = 16'd1; c0.a = pl; c0.ext = x_ext;
-    x_ext += 32'd1;
-    c0 = mk_cmd(c0, p_wt);
-    ref_exec(c0);                                           // 描述子進入參考 L2, XCMD 的 footprint 才能解讀
+    // 約 30%: 描述子在產生時以後門放進 L2 (批次開始前寫入; 該 line 不得被本批次先前的命令讀寫), 不需要 DMA_LD,
+    // 所以 XCMD 可以不等待 (wt = 0)
+    bd = (x_dir == 0) && (x_gonly || x_dfull || rnd(30)) && !bt_l2[l2i(pl)];   // 批次中的命令 footprint 在產生時記錄 (XCMD 的 footprint 依當時的描述子)
+    if (bd) begin
+      rl2[l2i(pl)] = d; bd_line.push_back(l2i(pl)); bd_data.push_back(d); c0 = '0;
+    end else begin
+      rext[x_ext] = d; emem[x_ext] = d;
+      c0 = '0; c0.id = id0; c0.op = NPU_OP_DMA_LD; c0.k = 16'd1; c0.a = pl; c0.ext = x_ext;
+      x_ext += 32'd1;
+      c0 = mk_cmd(c0, p_wt);
+      ref_exec(c0);                                         // 描述子進入參考 L2, XCMD 的 footprint 才能解讀
+    end
     c1 = '0; c1.id = id1; c1.op = NPU_OP_XCMD; c1.a = pl;
     c1.ext = $urandom(); c1.b = 26'($urandom()); c1.c = 26'($urandom()); c1.k = 16'($urandom());   // 其他欄位忽略
     c1 = mk_cmd(c1, p_wt);
@@ -1059,10 +1091,40 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     foreach (ids[i]) ids[i] = 8'(i);
     ids.shuffle();
     prog.delete(); prog_pos.delete(); cpl_pos.delete(); pidx = 0; ncpl = 0;
-    acc_clear();
+    acc_clear(); foreach (bt_l2[q]) bt_l2[q] = 0;
     vec_err_exp = 0; vec_err_got = 0;
     for (int i = 0; i < ncmd; i++) begin
-      if (!big && mode == 0 && i + 1 < ncmd && rnd(15)) begin                                    // DMA_LD 位址表 + 間接 DMA
+      if (!big && mode == 1 && i + 1 < ncmd && rnd(8)) begin                                   // GEMM 突發中的 XGEMM (v6.3.18)
+        npu_tile_cmd_t c0, c1;
+        bit bd;
+        x_gonly = 1; gen_xcmd(ids[i], ids[i + 1], p_wt, c0, c1, bd); x_gonly = 0;
+        if (bd) begin c1.id = ids[i]; prog.push_back(c1); prog_pos[int'(c1.id)] = i; ref_exec(c1); continue; end
+        prog.push_back(c0); prog_pos[int'(c0.id)] = i;
+        prog.push_back(c1); prog_pos[int'(c1.id)] = i + 1;
+        ref_exec(c1);
+        i++;
+        continue;
+      end
+      if (!big && mode == 0 && x_dir == 0 && i + NDC + 2 < ncmd && rnd(3)) begin               // NDC 個長 DMA_LD 之後的 XDMA (v6.3.18)
+        npu_tile_cmd_t c0, c1;
+        bit bd;
+        for (int q = 0; q < NDC; q++) begin
+          npu_tile_cmd_t cd;
+          cd = '0; cd.id = ids[i]; cd.op = NPU_OP_DMA_LD; cd.k = 16'(ur(40, 80)); cd.a = pick_l2(80); cd.ext = pick_ext();
+          if (cd.ext >= 32'hDFE0_0000 && cd.ext < 32'hE000_0000) cd.ext = cd.ext - 32'h0020_0000;
+          cd = mk_cmd(cd, 0);
+          prog.push_back(cd); prog_pos[int'(cd.id)] = i; ref_exec(cd);
+          i++;
+        end
+        x_dfull = 1; gen_xcmd(ids[i], ids[i + 1], 0, c0, c1, bd); x_dfull = 0;
+        if (bd) begin c1.id = ids[i]; prog.push_back(c1); prog_pos[int'(c1.id)] = i; ref_exec(c1); continue; end
+        prog.push_back(c0); prog_pos[int'(c0.id)] = i;
+        prog.push_back(c1); prog_pos[int'(c1.id)] = i + 1;
+        ref_exec(c1);
+        i++;
+        continue;
+      end
+      if (!big && mode == 0 && x_dir == 0 && i + 1 < ncmd && rnd(15)) begin                      // DMA_LD 位址表 + 間接 DMA
         npu_tile_cmd_t c0, c1;
         gen_ind(ids[i], ids[i + 1], p_wt, c0, c1);
         prog.push_back(c0); prog_pos[int'(c0.id)] = i;
@@ -1071,7 +1133,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
         i++;
         continue;
       end
-      if (!big && mode == 0 && i + 1 < ncmd && rnd((focus == 5) ? 70 : 15)) begin             // KV, 或 DMA_LD top-k + MOE
+      if (!big && mode == 0 && x_dir == 0 && i + 1 < ncmd && rnd((focus == 5) ? 70 : 15)) begin   // KV, 或 DMA_LD top-k + MOE (定向 XCMD 時略過)
         npu_tile_cmd_t c0, c1;
         int nl;
         gen_llm(ids[i], ids[i + 1], p_wt, c0, c1, nl);
@@ -1082,7 +1144,9 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       end
       if (!big && mode == 0 && i + 1 < ncmd && (x_dir > 0 || rnd(12))) begin                  // DMA_LD 描述子 + XCMD (v6.3.18)
         npu_tile_cmd_t c0, c1;
-        gen_xcmd(ids[i], ids[i + 1], p_wt, c0, c1);
+        bit bd;
+        gen_xcmd(ids[i], ids[i + 1], p_wt, c0, c1, bd);
+        if (bd) begin c1.id = ids[i]; prog.push_back(c1); prog_pos[int'(c1.id)] = i; ref_exec(c1); continue; end
         prog.push_back(c0); prog_pos[int'(c0.id)] = i;
         prog.push_back(c1); prog_pos[int'(c1.id)] = i + 1;
         ref_exec(c1);
@@ -1113,6 +1177,8 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
         ref_exec(c);
       end
     end
+    foreach (bd_line[q]) l2_bd_wr(bd_line[q], bd_data[q]);   // 後門描述子 (gen_xcmd)
+    bd_line.delete(); bd_data.delete();
     rst_at = (ur(0, 9) == 0 && !big) ? ur(10, 3000) : -1;
     in_batch = 1;
     for (int w = 0; ncpl != ncmd && !(rst_at >= 0 && w >= rst_at); w++) @(posedge clk);
@@ -1573,7 +1639,9 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     else if (cdv) begin                                    // 跑到端到端 coverage 全部命中 (最多 nb 個 batch) 再多跑 5 個
       int extra = 5;
       for (int b = 0; b < int'(nb) && extra > 0; b++) begin
+        if (b == 3) x_dir = 16;                          // 定向 XCMD 批次 (同一般模式的 b == 11)
         batch(ur(nc / 2, nc));
+        x_dir = 0;
         if (cdv_holes() == 0) begin if (cdv_closed_at < 0) cdv_closed_at = b + 1; extra--; end
       end
       $display("CDV: e2e bins %0d, holes %0d, closed after %0d batches", $bits(dut.u_e2e.hit), cdv_holes(), cdv_closed_at);
@@ -1587,7 +1655,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       pl.delete(); pl.push_back(pr == 5 ? 7 : pr); if (b == 13) pl.push_back(5); if (b == 3) pl.push_back(6);
       foreach (pl[i]) fill_all(pl[i]);
     end else begin
-      if (b == 11) x_dir = 12;                      // 定向: 不合法的 XDMA 描述子 (轉置列數 / 總 line 數) 必須當 NOP
+      if (b == 11) x_dir = 16;                      // 定向: 不合法的 XDMA 描述子 (轉置列數 / 總 line 數) 必須當 NOP
       batch((b % 5 == 0) ? 1 + ur(0, 3) : ur(nc / 2, nc), b == 1 && !$test$plusargs("no_big"));
       x_dir = 0;
     end
