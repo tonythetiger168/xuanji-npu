@@ -454,6 +454,9 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     endcase
     f = footprint(c);
     c.wt = rnd(p_wt);
+    // 保留 op 7 很少出現 (約 1%), 再乘上 p_wt 時 cg_disp.x_op_wt 的 (rsvd, wt=1) 偶爾整個回歸都打不到
+    // (外部埠加寬組態的 nightly 曾因此失敗); mode 0 的 op 7 另以 1/2 機率設 wt (wt 的 NOP 只等待, 不影響結果)
+    if (mode == 0 && c.op == npu_op_e'(7) && rnd(50)) c.wt = 1'b1;
     if (conflicts(f)) c.wt = 1'b1;
     if (c.wt) acc_clear();
     acc_add(f);
