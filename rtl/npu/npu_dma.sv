@@ -30,11 +30,23 @@
 //   總 line 數 k × cw 須 <= 65535 (計數器為 16 bit; 較長的 gather 由軟體切成多個命令)。
 //   E = 0xFFFF_FFFF 為略過: LD 寫 0 到該項的 L2 line (不讀外部; 為保持 FIFO 順序, 等先前的外部讀取都回來才進入),
 //   ST 不寫外部 (L2 照讀)。位址表經 host 讀埠讀取 (2 個 line 緩衝, 預取下一個; ST 時與資料讀取共用, 位址表優先)。
+//
+// XDMA (v6.3.18, cmd_xd.x = 1; docs/npu_next.md §1.2 / §4; 不與間接同時使用):
+//   3D: 第 (i2, i1, i0) 個 line (i0 < n0 = cmd_cols, i1 < n1, i2 為面): 外部 = ext + i2·es2 + i1·es1 + i0,
+//   L2 = l2 + i2·ls2 + i1·ls1 + i0 (解碼時 i0 × 2 + 半)。ls1 = 0: 列接續 (n0 個 line, 解碼 2·n0); ls2 = 0: 面接續 (n1 × 列距)。
+//   cmd_n = 總 line 數 n0·n1·n2 (orca_npu_ss 計算, <= 65535)。兩端各自以 (列內位置, 列, 面起點) 計數器前進:
+//   外部端在外部的握手 (LD 讀 grant / ST 寫 grant), L2 端在 L2 的握手 (LD 寫完一個外部 line / ST 讀 grant)。
+//   轉置 (tr = 1, TN > 0, 元素 1 byte, 不解碼): 每 TN 列一組, 組內 j (0..n0-1) 在外、列 r 在內; 外部第 (g, j, r) 個 line
+//   = ext + (g·TN + r)·es1 + j。L2 端連續 (k 優先: 每組每個 j 佔 TN 個 line)。LD: 收 TN 個外部 line (列優先) 到 tbuf
+//   後寫出 TN 個 L2 line, 第 l 個 line 的 byte b = 元素 (r = e % TN, c = e / TN) (e = l·64 + b), 即 tbuf[r] 的 byte c;
+//   ST 反向: 收 TN 個 L2 line 後寫出 TN 個外部 line, 第 r 個 line 的 byte c = L2 的 byte c·TN + r。收集與寫出不重疊
+//   (單一緩衝, 吞吐量約 0.5 line/拍)。n1 須為 TN 的倍數 (orca_npu_ss 檢查)。
 module npu_dma
   import npu_pkg::*;
 #(
   parameter int OUT = 8,                // 在途上限 / FIFO 深度 (2 的冪)
-  parameter int DW  = 512               // line 資料寬度 (形式驗證以較窄的 DW 證明; 須為 32 的倍數且 >= 64)
+  parameter int DW  = 512,              // line 資料寬度 (形式驗證以較窄的 DW 證明; 須為 32 的倍數且 >= 64)
+  parameter int TN  = 0                 // v6.3.18: 轉置的區塊列數 (= GEMM 陣列 N, 2 的冪); 0 = 不支援轉置
 )(
   input  logic clk, rst_n,
   input  logic        cmd_valid,
@@ -48,6 +60,7 @@ module npu_dma
   input  logic [25:0] cmd_stride,       // 2D: 列距 (line)
   input  logic        cmd_ind,          // 間接 (v6.3.13): 外部位址取自 L2 的位址表 (見檔頭)
   input  logic [25:0] cmd_list,         // 間接: 位址表的 L2 line 位址
+  input  npu_xdma_t   cmd_xd,           // v6.3.18: XDMA 擴充欄位 (見檔頭)
   output logic        done,
   output logic        busy,
   // NPU L2 (npu_core host 埠)
@@ -74,6 +87,9 @@ module npu_dma
   localparam int NE = DW / 8;           // 每個 L2 line 的 byte 數 (解碼時 = 半個外部 line 的 4 bit 元素數)
   if ((1 << OW) != OUT || OUT < 2) begin : g_bad
     $error("npu_dma: OUT 須為 2 的冪且 >= 2");
+  end
+  if (TN > 0 && (DW != 512 || TN > OUT || (TN & (TN - 1)) != 0)) begin : g_bad_tn
+    $error("npu_dma: 轉置需要 DW = 512、TN 為 2 的冪且 <= OUT");
   end
   if (DW % 32 != 0 || DW < 64) begin : g_bad_dw
     $error("npu_dma: DW 須為 32 的倍數且 >= 64 (位址表每 line 至少 2 項)");
@@ -112,6 +128,17 @@ module npu_dma
   wire           lo = ~lh;               // 另一項 (以 1 bit 訊號索引; ~lh 直接放進索引運算式時, sv2v 會在 32 bit 語境展開)
   logic [EW-1:0] ent;                     // 外部端目前的項在 line 內的位置
   logic          hp, hp_l;                // host 讀埠: 上一拍有請求未 grant / 當時選的是位址表讀取 (請求保持)
+  // XDMA (v6.3.18)
+  logic          x, tr;                   // XDMA / 轉置
+  logic [15:0]   n0m1, n1m1;              // n0 − 1 / n1 − 1
+  logic [31:0]   es1, es2;
+  logic [25:0]   ls1, ls2;
+  logic [15:0]   xc, xr;                  // 外部端: 列內位置 (轉置: j) / 列 (轉置: 組內列 r)
+  logic [31:0]   xrow, xpl;               // 外部端: 目前列的起點 / 目前面 (轉置: 組) 的起點
+  logic [15:0]   lc, lr;                  // L2 端 (3D, 非轉置): 列內位置 / 列
+  logic [25:0]   lrow, lpl;               // L2 端: 目前列的起點 / 目前面的起點
+  logic          t_full, t_pop, t_wf;     // 轉置: 緩衝已滿 (寫出中) / FIFO → 緩衝 / 寫出一個 line
+  logic [DW-1:0] t_dat;                   // 轉置: 本次寫出的 line
 
   // 在途 (已讀未寫) line 數 = iss - wr <= OUT (SVA a_outst), 只需低 log2(OUT)+1 bit 的差
   wire [OW:0] outst = iss[OW:0] - wr[OW:0];
@@ -142,18 +169,19 @@ module npu_dma
   wire sel_l   = hp ? hp_l : l_need;
   wire d_hreq  = can_iss && st;
   assign m_rd_req  = can_iss && !st && !e_skip;
-  wire [31:0] e_addr = ind ? (ext + e_val + 32'(col)) : (erow + 32'(col));   // 外部端目前的 line 位址
+  wire [31:0] e_addr = ind ? (ext + e_val + 32'(col)) : x ? (xrow + 32'(xc)) : (erow + 32'(col));   // 外部端目前的 line 位址
+  wire        x3 = x && !tr;              // 3D L2 位址 (轉置時 L2 端連續)
   assign m_rd_addr = e_addr;
   assign h_rd_req  = sel_l || d_hreq;
-  assign h_rd_line = sel_l ? (list + 26'(lf)) : (l2 + 26'(iss));
+  assign h_rd_line = sel_l ? (list + 26'(lf)) : x3 ? (lrow + 26'(lc)) : (l2 + 26'(iss));
   // 寫端: FIFO 頭 → LD 寫 L2, ST 寫外部 (間接 ST 的略過項: 不寫外部, 直接釋放)
-  assign h_wr_req  = act && f_nempty && !st;
-  assign h_wr_line = dec ? (l2 + 26'({wr, half})) : (l2 + 26'(wr));
-  assign h_wr_data = dec ? w_dec : f_head;
+  assign h_wr_req  = tr ? (act && !st && t_full) : (act && f_nempty && !st);
+  assign h_wr_line = x3 ? (lrow + (dec ? 26'({lc, half}) : 26'(lc))) : dec ? (l2 + 26'({wr, half})) : (l2 + 26'(wr));
+  assign h_wr_data = tr ? t_dat : dec ? w_dec : f_head;
   wire   st_wv     = act && f_nempty && st && e_v;
-  assign m_wr_req  = st_wv && !e_skip;
+  assign m_wr_req  = tr ? (act && st && t_full) : (st_wv && !e_skip);
   assign m_wr_addr = e_addr;
-  assign m_wr_data = f_head;
+  assign m_wr_data = tr ? t_dat : f_head;
 
   // grant 只在本端有請求時有效 (外部埠的 gnt 可能與 req 無關)
   wire l_fire = sel_l && h_rd_gnt;
@@ -161,8 +189,13 @@ module npu_dma
   wire push   = st ? (d_hreq && !sel_l && h_rd_gnt) : (m_rd_rvalid || ld_skip);
   wire w_fire = st ? ((m_wr_req && m_wr_gnt) || (st_wv && e_skip)) : (h_wr_req && h_wr_gnt);
   wire pop    = w_fire && (!dec || half);  // 解碼: 後半寫完才釋放 FIFO 頭
+  // 轉置: FIFO 頭進緩衝 (t_pop) 與寫出 (w_fire) 分開; 寫出的 line 數 wr 在寫出時前進
+  wire f_pop  = tr ? t_pop : pop;
+  wire w_inc  = tr ? w_fire : pop;
+  assign t_wf = tr && w_fire;
   wire [DW-1:0] push_d = st ? h_rd_data : ld_skip ? '0 : m_rd_rdata;
-  wire e_step = st ? pop : iss_ok;        // 外部端前進一個 line
+  wire e_step = st ? w_inc : iss_ok;      // 外部端前進一個 line
+  wire l_step = st ? iss_ok : pop;        // L2 端前進一個 (外部) line (3D)
   wire e_wrap = ind ? (col == ((cols == '0) ? 16'd0 : cols - 1'b1)) : ((cols != '0) && (col == cols - 1'b1));
   wire e_next = e_step && e_wrap;         // 間接: 本拍用完目前的項
   wire l_free = ind && e_next && (ent == EW'(EPL - 1));   // 間接: 用完 lb[lh] 的最後一項
@@ -173,6 +206,8 @@ module npu_dma
       n <= '0; iss <= '0; wr <= '0; cols <= '0; col <= '0; stride <= '0; erow <= '0;
       f_rd <= '0; f_wr <= '0; f_cnt <= '0;
       list <= '0; nl <= '0; lf <= '0; lb <= '0; lbv <= '0; lh <= 1'b0; ent <= '0; hp <= 1'b0; hp_l <= 1'b0;
+      x <= 1'b0; tr <= 1'b0; n0m1 <= '0; n1m1 <= '0; es1 <= '0; es2 <= '0; ls1 <= '0; ls2 <= '0;
+      xc <= '0; xr <= '0; xrow <= '0; xpl <= '0; lc <= '0; lr <= '0; lrow <= '0; lpl <= '0;
     end else begin
       hp <= h_rd_req && !h_rd_gnt; hp_l <= sel_l;
       if (cmd_valid && cmd_ready) begin
@@ -187,11 +222,45 @@ module npu_dma
         fmt <= cmd_fmt; dec <= !cmd_st && (cmd_fmt != 2'd0); half <= 1'b0; ind <= cmd_ind;
         cols <= cmd_cols; stride <= cmd_stride; col <= '0; erow <= cmd_ext;
         list <= cmd_list; nl <= cmd_ind ? LW'((32'(cmd_n) + EPL - 1) / EPL) : '0; lf <= '0; lbv <= '0; lh <= 1'b0; ent <= '0;
+        x <= cmd_xd.x; tr <= cmd_xd.x && cmd_xd.tr && (TN > 0);
+        n0m1 <= (cmd_cols == '0) ? '0 : cmd_cols - 1'b1; n1m1 <= (cmd_xd.n1 == '0) ? '0 : cmd_xd.n1 - 1'b1;
+        es1 <= cmd_xd.es1; es2 <= cmd_xd.es2; ls1 <= cmd_xd.ls1; ls2 <= cmd_xd.ls2;
+        xc <= '0; xr <= '0; xrow <= cmd_ext; xpl <= cmd_ext; lc <= '0; lr <= '0; lrow <= cmd_l2; lpl <= cmd_l2;
       end else if (done) begin
         act <= 1'b0;
       end else begin
         if (iss_ok) iss <= iss + 1'b1;
-        if (pop)    wr  <= wr + 1'b1;
+        if (w_inc)  wr  <= wr + 1'b1;
+        // XDMA 外部端: 3D (列內 → 列 → 面) 或轉置 (組內列 r → j → 組)
+        if (x && e_step) begin
+          if (!tr) begin
+            if (xc == n0m1) begin
+              xc <= '0;
+              if (xr == n1m1) begin xr <= '0; xpl <= xpl + es2; xrow <= xpl + es2; end
+              else begin xr <= xr + 1'b1; xrow <= xrow + es1; end
+            end else xc <= xc + 1'b1;
+          end else begin
+            if (xr == 16'(TN - 1)) begin
+              xr <= '0;
+              if (xc == n0m1) begin xc <= '0; xpl <= xpl + (es1 << $clog2(TN > 1 ? TN : 2)); xrow <= xpl + (es1 << $clog2(TN > 1 ? TN : 2)); end
+              else begin xc <= xc + 1'b1; xrow <= xpl; end
+            end else begin xr <= xr + 1'b1; xrow <= xrow + es1; end
+          end
+        end
+        // XDMA L2 端 (3D): ls1 / ls2 = 0 時接續
+        if (x3 && l_step) begin
+          if (lc == n0m1) begin
+            lc <= '0;
+            if (lr == n1m1) begin
+              lr <= '0;
+              lpl  <= (ls2 != '0) ? lpl + ls2 : (ls1 != '0) ? lrow + ls1 : lrow + (dec ? 26'({lc + 1'b1, 1'b0}) : 26'(lc + 1'b1));
+              lrow <= (ls2 != '0) ? lpl + ls2 : (ls1 != '0) ? lrow + ls1 : lrow + (dec ? 26'({lc + 1'b1, 1'b0}) : 26'(lc + 1'b1));
+            end else begin
+              lr <= lr + 1'b1;
+              lrow <= (ls1 != '0) ? lrow + ls1 : lrow + (dec ? 26'({lc + 1'b1, 1'b0}) : 26'(lc + 1'b1));
+            end
+          end else lc <= lc + 1'b1;
+        end
         if (dec && w_fire) half <= ~half;
         if (e_step) begin
           if (e_wrap) begin col <= '0; erow <= erow + 32'(stride); end
@@ -207,12 +276,43 @@ module npu_dma
         if (e_next) ent <= ent + 1'b1;
       end
       if (push) f_wr <= f_wr + 1'b1;
-      if (pop)  f_rd <= f_rd + 1'b1;
-      f_cnt <= f_cnt + (OW+1)'(push) - (OW+1)'(pop);
+      if (f_pop) f_rd <= f_rd + 1'b1;
+      f_cnt <= f_cnt + (OW+1)'(push) - (OW+1)'(f_pop);
     end
   end
   // FIFO 資料陣列不重置; 只在 push 時寫入
   always_ff @(posedge clk) if (push) fifo[f_wr] <= push_d;
+
+  // ---------------- 轉置緩衝 (v6.3.18, TN > 0) ----------------
+  if (TN > 0) begin : g_tr
+    localparam int TW = $clog2(TN > 1 ? TN : 2);
+    logic [TN-1:0][DW-1:0] tbuf;          // 收集的 TN 個 line (只在 t_pop 寫入)
+    logic [TW:0]   t_cnt;                 // 已收集數 (TN = 滿, 寫出中)
+    logic [TW-1:0] t_out;                 // 寫出中的 line
+    logic [TN-1:0][DW-1:0] p_ld, p_st;    // 轉置後的 TN 個 line (LD: k 優先; ST: 列優先)
+    for (genvar l = 0; l < TN; l++) begin : g_l
+      for (genvar b = 0; b < 64; b++) begin : g_b
+        assign p_ld[l][b * 8 +: 8] = tbuf[(l * 64 + b) % TN][((l * 64 + b) / TN) * 8 +: 8];
+        assign p_st[l][b * 8 +: 8] = tbuf[(b * TN + l) / 64][((b * TN + l) % 64) * 8 +: 8];
+      end
+    end
+    assign t_full = (t_cnt == (TW+1)'(TN));
+    assign t_pop  = act && tr && f_nempty && !t_full;
+    assign t_dat  = st ? p_st[t_out] : p_ld[t_out];
+    always_ff @(posedge clk or negedge rst_n)
+      if (!rst_n) begin t_cnt <= '0; t_out <= '0; end
+      else if (cmd_valid && cmd_ready) begin t_cnt <= '0; t_out <= '0; end
+      else begin
+        if (t_pop) t_cnt <= t_cnt + 1'b1;
+        if (t_wf) begin
+          if (t_out == TW'(TN - 1)) begin t_out <= '0; t_cnt <= '0; end
+          else t_out <= t_out + 1'b1;
+        end
+      end
+    always_ff @(posedge clk) if (t_pop) tbuf[t_cnt[TW-1:0]] <= f_head;
+  end else begin : g_no_tr
+    assign t_full = 1'b0; assign t_pop = 1'b0; assign t_dat = '0;
+  end
 
 `ifdef FORMAL
   // ---------------- 形式驗證 (SymbiYosys, formal/npu_dma; 模擬時不編入) ----------------
@@ -224,6 +324,9 @@ module npu_dma
   initial assume (!rst_n);
   wire [15:0] f_in = st ? iss : (wr + 16'(f_cnt));     // 本命令已進入 FIFO 的 line 數
   always @(*) if (rst_n) assume (!m_rd_rvalid || (act && !st && f_in != iss));
+  // v6.3.18 XDMA (3D / 轉置) 不在此證明範圍: 由 subsystem CRV 驗證 (證明的是舊的 1D / 2D / 解碼 / 間接路徑, 程式碼路徑不變)
+  always @(*) if (rst_n && cmd_valid) assume (!cmd_xd.x);
+  always @(*) if (rst_n) assert (!x && !tr);
   // 間接命令每項最多 2 個 line (cw 為 1 / 2: 讓「line 數 = 項數 × cw」的歸納不需要乘法器; 任意 cw 由 CRV 驗證)
   always @(*) if (rst_n && cmd_valid && cmd_ind) assume (cmd_cols <= 16'd2 && (cmd_cols != 16'd2 || !cmd_n[15]));   // k × cw <= 65535
   // 檢查器自己的解碼參考 (與 RTL 的 dec4 分開寫: 以 E2M1 的定義 2^(e-1) × (1 + m/2) × 2 計算)

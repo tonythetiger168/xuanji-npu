@@ -17,7 +17,8 @@ module npu_dma_mc
   parameter int NDC = 2,                // 通道數
   parameter int OUT = 8,                // 每個通道的在途上限 (2 的冪)
   parameter int DW  = 512,
-  parameter int NP  = 1                 // 埠數: 1 (所有通道共用) 或 NDC (每個通道一組)
+  parameter int NP  = 1,                // 埠數: 1 (所有通道共用) 或 NDC (每個通道一組)
+  parameter int TN  = 0                 // v6.3.18: 轉置的區塊列數 (= GEMM 陣列 N; 0 = 不支援轉置)
 )(
   input  logic clk, rst_n, test_en,
   input  logic        cmd_valid,
@@ -32,6 +33,7 @@ module npu_dma_mc
   input  logic [25:0] cmd_stride,
   input  logic        cmd_ind,
   input  logic [25:0] cmd_list,
+  input  npu_xdma_t   cmd_xd,           // v6.3.18 XDMA 擴充欄位 (見 npu_dma)
   output logic        cpl_valid,
   input  logic        cpl_ready,
   output logic [7:0]  cpl_id,
@@ -88,11 +90,11 @@ module npu_dma_mc
   for (genvar i = 0; i < NDC; i++) begin : g_ch
     logic gclk;
     clock_gate u_icg (.clk(clk), .en(c_busy[i] || c_take[i] || !rst_n), .test_en(test_en), .clk_out(gclk));
-    npu_dma #(.OUT(OUT), .DW(DW)) u_dma (
+    npu_dma #(.OUT(OUT), .DW(DW), .TN(TN)) u_dma (
       .clk(gclk), .rst_n(rst_n),
       .cmd_valid(c_take[i]), .cmd_ready(c_ready[i]), .cmd_st(cmd_st), .cmd_fmt(cmd_fmt),
       .cmd_ext(cmd_ext), .cmd_l2(cmd_l2), .cmd_n(cmd_n), .cmd_cols(cmd_cols), .cmd_stride(cmd_stride),
-      .cmd_ind(cmd_ind), .cmd_list(cmd_list),
+      .cmd_ind(cmd_ind), .cmd_list(cmd_list), .cmd_xd(cmd_xd),
       .done(c_done[i]), .busy(c_busy[i]),
       .h_rd_req(c_hrd_req[i]), .h_rd_line(c_hrd_line[i]), .h_rd_gnt(c_hrd_gnt[i]), .h_rd_data(c_hrd_data[i]),
       .h_wr_req(c_hwr_req[i]), .h_wr_line(c_hwr_line[i]), .h_wr_data(c_hwr_data[i]), .h_wr_gnt(c_hwr_gnt[i]),

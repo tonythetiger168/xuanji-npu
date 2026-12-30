@@ -1,6 +1,6 @@
-# 下一版 NPU: scratchpad、卷積、3D / 轉置 DMA 規格 (v6.4 草案)
+# NPU v6.3.18: scratchpad、卷積、3D / 轉置 DMA 規格與驗證計畫
 
-狀態: 規格草案 + RTL 進行中 (2026-12-30)。來源: minisim 專案對照 Arm Ethos-U85、Gemmini、Hailo 的需求清單第 1–3 項。
+狀態: 規格 + RTL 進行中 (2026-12-30)。做在現有的 v6.3 世代 (X1 系列: Nano / X1 / Pro / Max), 不另開新世代。來源: minisim 專案對照 Arm Ethos-U85、Gemmini、Hailo 的需求清單第 1–3 項。
 本版只做三項; 2:4 稀疏、權重 / 特徵圖壓縮、INT16 啟動值、argmax / resize / gather 擴充、訓練 (N1–N7) 與編譯器另案。
 
 三項共用同一組介面, 先定介面再定各項:
@@ -61,7 +61,7 @@ npu_core (XGEMM) 或 DMA (XDMA)。完成照舊回報命令的 `id`。描述子�
 | w8 | [25:0] | ls2: L2 面距 (line; 0 → n1 × ls1) |
 
 第 (i2, i1, i0) 個 line: 外部 = ext + i2·es2 + i1·es1 + i0, L2 = l2 + i2·ls2 + i1·ls1 + i0 (解碼時 L2 端每個外部 line 佔 2 個 line,
-L2 的 i0 項 × 2)。總 line 數 n0·n1·n2 ≤ 2^32 − 1 (計數器 32 bit)。
+L2 的 i0 項 × 2)。總 line 數 n0·n1·n2 ≤ 65535 (超過時整個命令當 NOP, 只回報完成)。
 L2 端有列距是為了**卷積的補零**: 把特徵圖載入已清零的較大緩衝區內部 (邊框 = padding), 不必在外部記憶體先補零。
 
 既有的 DMA_LD / DMA_ST (op 1 / 2, 含 2D、間接) 行為不變。
@@ -83,7 +83,7 @@ Nc / N 次。L2 讀取頻寬是 X1-Max (N = 32, 24 CU, 32 bank) 的瓶頸, 也�
 
 | 組態 | SPL | SPM_L (預設) | SPM 容量 / CU | SPM 可放的 K 上限 |
 |---|---|---|---|---|
-| X1-Nano (N=4) | 16 | 64 | 4 KiB | 1024 |
+| X1-Nano (N=4) | 16 | 128 | 8 KiB | 2048 |
 | X1 (N=8) | 8 | 256 | 16 KiB | 2048 |
 | X1-Pro (N=16) | 4 | 512 | 32 KiB | 2048 |
 | X1-Max (N=32) | 2 | 1024 | 64 KiB | 2048 |
@@ -148,8 +148,9 @@ A (或 B) 運算元。實作上以 N × 64 B 的區塊為單位: 讀列 0..N−1
 n1 須為 N 的倍數, 每 N 列一組, 組 g 的 L2 起點 = l2 + g·ls2' (ls2' = n0·N, 或以 ls1 指定)。
 ST 轉置是反方向 (k 優先的 L2 → 列優先的外部)。
 
-- 緩衝: 兩個 N × 64 B 區塊 (乒乓), 一個收外部的 N 個 line, 另一個送出轉置後的 N 個 line; 讓 LD 維持每拍 1 line。
-  X1 (N = 8) 每通道 1 KiB, X1-Max (N = 32) 每通道 4 KiB。
+- 緩衝 (v1): 一個 N × 64 B 區塊, 收齊 N 個 line 後轉置送出, 送完才收下一組, 約每 2 拍 1 line。X1 (N = 8) 每通道 512 B,
+  X1-Max (N = 32) 每通道 2 KiB。乒乓 (每拍 1 line) 留到量測顯示轉置是瓶頸再做。
+- 限制: tr = 1 時 fmt 須為 0、n2 須為 1、n1 須為 N 的倍數, 否則命令當 NOP。
 - 讀取順序: 一組內 j 在外、列 r 在內 (外部位址 ext + r·es1 + j), 外部讀回應依序, 所以不需要重排緩衝。
 - 解碼 (fmt) 與轉置不同時使用 (v1); 間接 (gather) 與轉置不同時使用: gather 先到 L2, 再用 L2 → 外部 → L2 的轉置, 或日後加
   L2 → L2 轉置。
@@ -171,3 +172,81 @@ subsystem CRV: 隨機 N 的倍數列數、n0、es1、LD 後以一般 GEMM 驗證
 | 7 | 效能量測: spm 前後 L2 讀取次數、X1-Max 小 K 利用率; 卷積 3×3 的利用率 | TB +perf |
 
 每一步走既有的驗證標準 (參考模型 + CRV + SVA + coverage 100% + mutation 全殺 + 形式), 各自一個 PR。
+
+## 6. 驗證計畫
+
+工具只用開源: Verilator 5.052 (模擬 + coverage)、SVA (bind 檔)、Yosys / SymbiYosys (形式)、YoWASP Yosys (coverage 豁免的不可達證明)。
+完成標準與既有 NPU 相同, 每項都要達到:
+
+- **coverage 100%**: line / branch / expression / toggle / FSM / SVA cover / covergroup, 在 Nano / X1 / Pro 三個組態各自收斂
+  (`dv/scripts/run_npu_cov.sh`、`run_npu_ss_cov.sh`); Max 只跑 smoke (記憶體不夠跑 coverage, 既有決定)。豁免要寫理由, 能證就附
+  `dv/formal_cov/*.prove`。
+- **mutation 全殺**: 每個新行為至少一個 mutant (`run_npu_mutation.sh`、`run_npu_ss_mutation.sh`)。
+- **形式**: 既有的 `formal/` 證明繼續通過; 替身 (stub) 的契約跟著新埠更新。
+- **bug 有重現**: 開發中抓到的 bug 都留一個能重現的 seed 或定向測試。
+
+### 6.1 scratchpad + 多 tile GEMM
+
+| 項目 | 內容 |
+|---|---|
+| 刺激 | `npu_gemm_cu_tb`: 約 1/3 命令 nt = 2..6; bts = 0 / B tile 互相重疊 / 分開; cts 隨機; spm 隨機, K 偏向 SPM 容量邊界 (2048、2049、> 2048 退回 L2); 與 acc / mx / fp / bf 並用; 隨機 grant、中途 reset。`npu_core_tb`: 多 tile 命令分到各 CU |
+| 參考 | 逐 tile 從記憶體讀 A / B 算 C (整數 / MX / FP8 / BF16 參考函式); 寫回位址必須落在某個 tile 的 C 區 |
+| SVA | F_NXT 恰一拍且只在非最後 tile 之後; 只有最後 tile 回報 done; spm tile 不讀 L2 的 A; SPM 只在 tile 0 的 A grant 拍寫; 每個命令的第一個 tile 從 L2 讀; 緩衝帳 (A 含在途的 SPM 讀取) |
+| cover / covergroup | 換 tile、spm 換 tile、容量退回、SPM 連續讀、SPM 滿、寫回器同拍接下一個 tile / 先閒置、多 tile 時新命令進來 |
+| mutant | SPM 位址差一、tile 0 不寫 SPM、tile 1 起仍讀 L2、bts / cts 不累加、最後 tile 前就 done、F_NXT 不重載 A 指標 |
+
+### 6.2 卷積 (隱式 im2col)
+
+| 項目 | 內容 |
+|---|---|
+| 刺激 | `npu_gemm_cu_tb`: 約 1/5 命令 cv = 1; Kh / Kw 1..7 (偏向 7×7 與 Kw = 1)、S = 1 / 2、Cin 隨機、nt 1..6、ntx 1..3 (含換輸出列); 列距 = 視窗寬或更大 (含非 64 的倍數)、通道距隨機; 特徵圖起點的 byte 位移 0..63, 讓視窗跨 1 / 2 / 3 個 line (3 個只有 N = 32); 約 1/8 的 K 不是 Kh·Kw 的倍數; 與 spm / acc / mx / fp 並用 |
+| 參考 | 直接卷積: 每個 k 拆成 (c, kh, kw), 從記憶體的特徵圖取 B[k][j], 再用與 GEMM 相同的參考函式 |
+| SVA | k 步帳 (緩衝項 + 未產生的項 = 剩餘要餵的項; 未產生 = 未讀視窗涵蓋 + 位移器內); 非卷積命令時視窗邏輯不動作; 產生不超過緩衝; 視窗 line 讀取次數 = 跨 line 數; tile 最後一步時視窗全部用完; 讀取位址 = 視窗 line |
+| cover / covergroup | 視窗跨 1 / 2 / 3 line、視窗之間無空拍、緩衝滿時視窗等待、K 截斷、換輸出列 / 不換、與 spm 並用、共用埠上 A 與視窗搶讀、tile 最後一項不滿; covergroup: 跨 line 數、S × Kw |
+| mutant | 步距 2 取錯 byte、kh 換列不加列距、換通道不加通道距、換輸出列不加 S·列距、跨 line 數少算、位移器不右移、K 截斷不處理 |
+| subsystem | `npu_ss_tb` 的 XCMD 產生器加入 cv = 1 (參數不合法 → NOP) |
+
+### 6.3 3D DMA 與轉置 DMA (XDMA)
+
+| 項目 | 內容 |
+|---|---|
+| 刺激 | `npu_ss_tb`: 隨機 XCMD (約 1/12 批次), 其中約 40% 為 XDMA: LD / ST、n0 / n1 / n2、外部與 L2 的列距 / 面距 (含 0 與重疊)、fmt 解碼; tr = 1 時 n1 為 N 的倍數、n0 隨機; 也送不合法的描述子 (總 line 數 > 65535、tr 配 fmt ≠ 0 / n2 > 1 / n1 不是 N 的倍數), 必須當 NOP |
+| 參考 | 子系統參考模型照描述子逐 line 搬移 (3D 位址公式), 轉置照「元素 (r, c) → L2 byte c·N + r」; 批次結束比對整個 L2 與外部記憶體 |
+| SVA | 描述子只為隊首的 XCMD 讀、請求保持到 grant、描述子到齊才分派; XGEMM 只進 npu_core、XDMA 只進 DMA、其餘 NOP; XCMD 不卡住分派 |
+| 形式 | 既有 DMA 的資料完整性證明加上轉置: anyconst 選一個 (組, j, r, byte), 追蹤它從外部讀回到 L2 寫入的位置與值 |
+| cover | XGEMM / XDMA / 不合法 → NOP、描述子讀取等 host 埠、描述子到了但目的佇列滿、轉置 LD / ST |
+| mutant | 3D 換面不加面距、L2 列距用成外部列距、轉置的列 / 欄對調、轉置寫回 line 差一、不合法描述子仍執行 |
+
+### 6.4 效能量測
+
+`npu_core_tb +perf`: spm 前後每個 tile 的 L2 讀取次數 (預期約減半)、X1-Max 小 K 的陣列利用率; 卷積 3×3 / 7×7、S = 1 / 2 的利用率
+(視窗讀取 vs 一般 B)。結果寫進 `docs/npu.md` 的效能表。
+
+### 6.5 編譯器輸出 testbench (RTL 測過之後)
+
+目標: 用編譯器 (`編譯器 repo`) 的真實輸出驗證 v6.3 X1 系列。
+
+- TB 把編譯器產生的 NPU 命令流與量化權重 / 輸入載入記憶體模型, 由 host (APB) 啟動 NPU 子系統, 跑完整個模型或一層。
+- 編譯器的功能模型產生逐筆的期望值 (每個命令完成時的輸出區), TB 在每個命令完成時比對 RTL 的記憶體內容, 全部一致才 PASS;
+  不一致時印出第一個不符的命令與位置。
+- 先做 CNN 一層 (卷積 + 多 tile + spm) 與 MLP / attention 一層 (GEMM + DMA + VEC), 再做整個小模型。
+- 介面 (命令流與記憶體映像的檔案格式) 以編譯器的輸出為準; 這部分等編譯器 PR 的格式定下後再寫。
+
+測試程式 (Tony 2026-12-30 同意, 依序): (1) 小 INT8 全連接層 (只用既有命令); (2) 小 CNN (卷積 + spm); (3) 小 transformer block,
+INT4 權重 (轉置 / 3D DMA、多 tile); (4) 一個完整的小模型端到端推理; (5) 一個小的訓練步 (前向、反向、權重更新)。
+編譯器提供: 128-bit 命令流、op 7 描述子、外部記憶體初始映像、每個命令 id 的期望輸出 (位址 + bytes)。
+
+**訓練步在 v6.3 的現況** (2026-12-30 對照 RTL):
+
+| 步驟 | NPU 上可做? | 說明 |
+|---|---|---|
+| 前向 GEMM | 可 | INT8 / FP8 / BF16 → FP32 C |
+| softmax + 交叉熵的梯度 | 可 | VEC: exp、recip、RSUM、SUB |
+| dX = dY·Wᵀ、dW = Xᵀ·dY | 部分 | 本版的轉置 DMA 只支援 1 byte 元素 (INT8 / FP8); dY 是 FP32, VEC 不能存成 FP8 (ST 只有 FP32 / BF16), 而 BF16 的 GEMM 是 byte-planar 版面, VEC 存的是交錯的 16 bit, 也沒有 2 byte 轉置 |
+| 啟動函數的反向 (ReLU / GELU) | 部分 | GELU 的導數可用 VEC 的 exp / MUL 算; ReLU 的遮罩需要比較 / 選擇, VEC 沒有這個指令 |
+| SGD 權重更新 (FP32 主權重) | 可 | VEC: LD、MUL、SUB、ST |
+| 更新後的權重轉回 GEMM 格式 | 缺 | 同上: 缺 FP8 量化存回、BF16 byte-planar 版面 |
+
+所以 (5) 目前要由 host 做格式 / 版面轉換才跑得完; 純 NPU 的訓練步要補: VEC 存 FP8 (含比例)、BF16 byte-planar 存回或 2 byte 轉置、
+比較 / 選擇指令。這些屬於訓練項目 (N1–N7), 另案處理。
+

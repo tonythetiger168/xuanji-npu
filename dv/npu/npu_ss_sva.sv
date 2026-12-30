@@ -141,7 +141,9 @@ module npu_ss_sva #(parameter int QD = 8, parameter int NCU = 4, parameter int N
   input logic [NDC-1:0] d_ch_busy,
   input logic [4:0] src_v, sel,
   input logic d_rd_req, d_wr_req, v_rd_req, v_wr_req, h_rd_req, h_rd_gnt, h_wr_req, m_rd_req, m_wr_req, m_rd_rvalid,
-  input logic vec_err
+  input logic vec_err,
+  input logic [1:0] x_st,
+  input logic x_rdy, x_gemm, x_dma, x_rd_gnt
 );
   default clocking cb @(posedge clk); endclocking
   default disable iff (!rst_n);
@@ -157,9 +159,21 @@ module npu_ss_sva #(parameter int QD = 8, parameter int NCU = 4, parameter int N
   a_wt:         assert property (q_pop && head_wt |-> oc == '0);
   a_no_stall:   assert property (q_hv && (!head_wt || oc == '0) &&
                                  ((head_op == 3'd0 && !h_nop && c_cmd_ready) || (head_op inside {3'd1, 3'd2} && d_cmd_ready) ||
+                                  (head_op == 3'd7 && x_rdy && x_gemm && c_cmd_ready) ||
+                                  (head_op == 3'd7 && x_rdy && x_dma && d_cmd_ready) ||
                                   (head_op == 3'd4 && !h_nop && !vec_cv && v_cmd_ready) || (h_nop && !nop_cv) ||
                                   (head_op inside {3'd5, 3'd6} && !llm_cv && !l_busy)) |-> q_pop);
-  a_rsvd:       assert property (q_hv && head_op == 3'd7 |-> h_nop);         // 保留的 op 7 當 NOP
+  // XCMD (v6.3.18): 描述子只為隊首的 XCMD 讀取, 請求保持到 grant; 描述子到齊才分派; XGEMM → npu_core, XDMA → DMA;
+  // 未知 xop / K = 0 / 卷積 / 不合法的 XDMA → NOP
+  a_x_rd:       assert property (x_st == 2'd1 |-> q_hv && head_op == 3'd7);
+  a_x_hold:     assert property (x_st == 2'd1 && !x_rd_gnt |=> x_st == 2'd1);
+  a_x_rdy:      assert property (x_rdy == (q_hv && head_op == 3'd7 && x_st == 2'd2));
+  a_x_disp:     assert property (q_pop && head_op == 3'd7 |-> x_rdy);
+  a_x_nop:      assert property (x_rdy && !x_gemm && !x_dma |-> h_nop);
+  a_x_excl:     assert property (!(x_gemm && x_dma));
+  a_x_dma:      assert property (g_dma && head_op == 3'd7 |-> x_dma);
+  a_x_core:     assert property (g_core && head_op == 3'd7 |-> x_gemm);
+  a_x_go:       assert property (x_st == 2'd0 && q_hv && head_op == 3'd7 && go |=> x_st == 2'd1);
   a_llm_op:     assert property (q_hv && head_op inside {3'd5, 3'd6} |-> !h_nop);   // KV / MOE 送 LLM 引擎 (k = 0 也是)
   a_llm_disp:   assert property (g_llm |-> head_op inside {3'd5, 3'd6} && !llm_cv && !l_busy);
   a_llm_slot:   assert property (l_done |-> !llm_cv);
@@ -209,7 +223,12 @@ module npu_ss_sva #(parameter int QD = 8, parameter int NCU = 4, parameter int N
   c_nop_slot:   cover property (go && h_nop && nop_cv);
   c_k0:         cover property (g_nop && head_op == 3'd0);
   c_vec_k0:     cover property (g_nop && head_op == 3'd4);
-  c_rsvd:       cover property (g_nop && head_op == 3'd7);
+  c_x_nop:      cover property (g_nop && head_op == 3'd7);
+  c_x_gemm:     cover property (g_core && c_cmd_ready && head_op == 3'd7);
+  c_x_wait:     cover property (x_st == 2'd1 && !x_rd_gnt);                 // 描述子讀取等 host 埠
+  c_x_full:     cover property (x_rdy && x_gemm && !c_cmd_ready);           // 描述子到了, npu_core 佇列滿
+  c_x_dma:      cover property (g_dma && d_cmd_ready && head_op == 3'd7);
+  c_x_dma_full: cover property (x_rdy && x_dma && !d_cmd_ready);
   c_llm_slot:   cover property (go && head_op inside {3'd5, 3'd6} && llm_cv && !l_busy);   // 等 LLM 完成槽
   c_llm_busy:   cover property (go && head_op inside {3'd5, 3'd6} && l_busy);              // 等 LLM 引擎
   c_host_llm_r: cover property (l_rd_req && (d_rd_req || v_rd_req));     // LLM 引擎與 DMA / VEC 同時要 host 讀埠
@@ -224,7 +243,7 @@ module npu_ss_sva #(parameter int QD = 8, parameter int NCU = 4, parameter int N
 
   covergroup cg_disp @(posedge clk iff rst_n && q_pop);
     cp_op: coverpoint head_op { bins gemm = {0}; bins ld = {1}; bins st = {2}; bins nop = {3}; bins vec = {4}; bins kv = {5};
-                                bins moe = {6}; bins rsvd = {7}; }
+                                bins moe = {6}; bins xcmd = {7}; }
     cp_wt: coverpoint head_wt;
     cp_oc: coverpoint oc { bins zero = {0}; bins one = {1}; bins few = {[2:4]}; bins many = {[5:$]}; }
     x_op_wt: cross cp_op, cp_wt;
@@ -255,7 +274,8 @@ bind orca_npu_ss npu_ss_sva #(.QD(QD), .NCU(NCU), .NDC(NDC)) u_sva (
   .d_cpl_valid, .nop_cv, .vec_cv, .c_cpl_valid, .c_cpl_ready, .c_busy, .d_busy, .v_busy, .v_done, .load, .d_ch_busy(u_dma.c_busy),
   .llm_cv, .l_busy, .l_done, .l_rd_req, .l_wr_req,
   .src_v, .sel, .d_rd_req, .d_wr_req, .v_rd_req, .v_wr_req, .h_rd_req, .h_rd_gnt, .h_wr_req,
-  .m_rd_req(|m_rd_req), .m_wr_req(|m_wr_req), .m_rd_rvalid(|m_rd_rvalid), .vec_err);   // 外部埠: 任一組 (NXP > 1)
+  .m_rd_req(|m_rd_req), .m_wr_req(|m_wr_req), .m_rd_rvalid(|m_rd_rvalid), .vec_err,   // 外部埠: 任一組 (NXP > 1)
+  .x_st, .x_rdy, .x_gemm, .x_dma, .x_rd_gnt);
 
 // v6.3.13 多通道 DMA: 每個通道的時脈閘控安全 + 通道使用的 coverage
 module npu_dma_mc_sva #(parameter int NDC = 2, parameter int NP = 1) (

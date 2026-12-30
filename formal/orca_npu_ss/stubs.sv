@@ -20,6 +20,8 @@ module npu_core #(parameter int N = 8, NCU = 4, NB = 4, DEPTH = 1024, QD = 4, NH
   input  logic cmd_a_signed, cmd_b_signed,
   input  logic cmd_acc, cmd_mx, input logic [25:0] cmd_s_line, input logic cmd_fp, cmd_bf,
   input  logic [15:0] cmd_nt, input logic [25:0] cmd_b_ts, cmd_c_ts, input logic cmd_spm,
+  input  logic cmd_cv, input logic [31:0] cmd_xb, input logic [19:0] cmd_rp, input logic [23:0] cmd_cp,
+  input  logic [2:0] cmd_kh, cmd_kw, input logic cmd_s2, input logic [15:0] cmd_ntx,
   output logic cpl_valid, input logic cpl_ready, output logic [7:0] cpl_id,
   input  logic [NH-1:0] h_rd_req, input logic [NH-1:0][25:0] h_rd_line, output logic [NH-1:0] h_rd_gnt,
   output logic [NH-1:0][511:0] h_rd_data,
@@ -50,11 +52,12 @@ module npu_core #(parameter int N = 8, NCU = 4, NB = 4, DEPTH = 1024, QD = 4, NH
     end
 endmodule
 
-module npu_dma_mc #(parameter int NDC = 2, OUT = 8, DW = 512, NP = 1) (
+module npu_dma_mc import npu_pkg::*; #(parameter int NDC = 2, OUT = 8, DW = 512, NP = 1, TN = 0) (
   input  logic clk, rst_n, test_en,
   input  logic cmd_valid, output logic cmd_ready, input logic [7:0] cmd_id, input logic cmd_st, input logic [1:0] cmd_fmt,
   input  logic [31:0] cmd_ext, input logic [25:0] cmd_l2, input logic [15:0] cmd_n,
   input  logic [15:0] cmd_cols, input logic [25:0] cmd_stride, input logic cmd_ind, input logic [25:0] cmd_list,
+  input  npu_xdma_t cmd_xd,
   output logic cpl_valid, input logic cpl_ready, output logic [7:0] cpl_id,
   output logic busy,
   output logic [NP-1:0] h_rd_req, output logic [NP-1:0][25:0] h_rd_line, input logic [NP-1:0] h_rd_gnt,

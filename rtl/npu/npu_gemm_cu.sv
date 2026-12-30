@@ -34,12 +34,19 @@
 // v6.3.16: 浮點格式 (cmd_fp = 1: FP8 E4M3 / E5M2 (cmd_a_signed / cmd_b_signed = 1 選 E5M2) 或 cmd_bf = 1: BF16 byte-planar;
 //   語意見 npu_pe_mac): npu_mma 直接產生 FP32 的 C。寫回器: 累加時舊的 C 以 FP32 相加 (fp_add); MX 時不做 INT32 → FP32
 //   轉換, 直接把 FP32 乘上比例 (MXFP8; inf / NaN 保持不變)。
-// v6.4: 多 tile 命令 + CU scratchpad (docs/npu_next.md §2)。一個命令算 nt 個輸出 tile (cmd_nt, 0 視為 1):
+// v6.3.18: 多 tile 命令 + CU scratchpad (docs/npu_next.md §2)。一個命令算 nt 個輸出 tile (cmd_nt, 0 視為 1):
 //   tile t 的 B = cmd_b_line + t × cmd_b_ts, C = cmd_c_line + t × cmd_c_ts, A 對所有 tile 相同。輸入端在 tile 的最後一個
 //   k 步餵入後進入 F_NXT 一拍 (npu_mma start + 載入下一個 tile 的指標), 寫回器依序寫各 tile 的 C, 只有最後一個 tile
 //   寫完才 done。cmd_spm = 1 且 A 的 line 數 al = ceil(K / SPL) <= SPM_L 時: tile 0 的每個 A line 在 grant 拍同時寫進
 //   scratchpad (spm[第幾個 line]), tile 1 起 A 改從 scratchpad 讀 (同步讀, 發出後下一拍進緩衝; 不佔 L2 讀取埠);
 //   al > SPM_L 時每個 tile 都從 L2 讀 A (結果相同)。scratchpad 只在一個命令內有效。CU 仍最多持有 3 個命令。
+// v6.3.18: 卷積 (cmd_cv = 1, docs/npu_next.md §3)。B 不從 L2 讀 B line, 改由特徵圖 X (CHW, 每列連續, byte 位址
+//   X[c][y][x] = xb + c·cp + y·rp + x) 產生: tile t (oy = t / ntx, ox0 = (t % ntx)·N) 的 B[k][j] = X[c][oy·S + kh][(ox0 + j)·S + kw],
+//   k = (c·Kh + kh)·Kw + kw。每個 (c, kh) 讀一次視窗 (起點 xb + c·cp + (oy·S + kh)·rp + ox0·S, 寬 W = (N - 1)·S + Kw byte,
+//   1..3 個 line, 經 B 的讀取軌) 進 wl, 再一次移位進位移器 wsh (byte 0 對齊視窗起點); 之後每拍產生一個 k 步
+//   (byte j = wsh[j·S]) 並把 wsh 右移 1 byte, 寫進 B 緩衝的空槽, 湊滿 SPL 步 (或 tile 的最後一步) 算一項。
+//   一個 tile 共產生 K 步 (K 不是 Kw 的倍數時最後一個視窗只用前段)。RP = 1 時 A / B 的讀取以優先權交替
+//   (視窗讀取比 B line 多, 不能嚴格輪流), 未拿到 grant 的請求保持。
 // 低功耗: 緩衝只在讀取 grant 拍更新; npu_mma 列級 clock gating (test_en 強制開啟)。
 module npu_gemm_cu
   import npu_pkg::*;
@@ -60,9 +67,16 @@ module npu_gemm_cu
   input  logic        cmd_fp, cmd_bf,        // v6.3.16: 1 = 浮點 (FP8, cmd_bf = 1 時 BF16), C 為 FP32
   input  logic [25:0] cmd_s_line,            // MX: 比例 line
   input  logic [7:0]  cmd_tag,               // 命令標籤, 完成時由 done_tag 帶回
-  input  logic [15:0] cmd_nt,                // v6.4: tile 數 (0 = 1)
-  input  logic [25:0] cmd_b_ts, cmd_c_ts,    // v6.4: 每個 tile 的 B / C line 位移
-  input  logic        cmd_spm,               // v6.4: A 放進 scratchpad, tile 1 起重用
+  input  logic [15:0] cmd_nt,                // v6.3.18: tile 數 (0 = 1)
+  input  logic [25:0] cmd_b_ts, cmd_c_ts,    // v6.3.18: 每個 tile 的 B / C line 位移
+  input  logic        cmd_spm,               // v6.3.18: A 放進 scratchpad, tile 1 起重用
+  input  logic        cmd_cv,                // v6.3.18: 卷積 (隱式 im2col: B 由特徵圖的列視窗產生, 見下)
+  input  logic [31:0] cmd_xb,                // 卷積: 特徵圖起點的 L2 byte 位址
+  input  logic [19:0] cmd_rp,                // 卷積: 列距 (byte)
+  input  logic [23:0] cmd_cp,                // 卷積: 通道距 (byte)
+  input  logic [2:0]  cmd_kh, cmd_kw,        // 卷積: 核高 / 核寬 (1..7, SVA 假設)
+  input  logic        cmd_s2,                // 卷積: 1 = 步距 2, 0 = 步距 1
+  input  logic [15:0] cmd_ntx,               // 卷積: 每個輸出列的 tile 數 (0 視為 1)
   output logic        done,                  // 一個命令的 C 已全部寫回 (保持到 done_ready)
   input  logic        done_ready,
   output logic [7:0]  done_tag,
@@ -130,6 +144,25 @@ module npu_gemm_cu
   logic          a_req, b_req, a_gnt, b_gnt; // 各取線軌的請求 / grant
   logic [511:0]  a_dat, b_dat;               // 各取線軌讀到的 line
   logic [511:0] c_line, c_line_n;
+  // 卷積
+  localparam int WB = (N - 1) * 2 + 7;       // 視窗最大 byte 數 (S = 2, Kw = 7)
+  logic        cv_r, s2_r;
+  logic [2:0]  kh_r, kw_r, khc;              // 核高 / 核寬 / 目前視窗的 kh
+  logic [19:0] rp_r;
+  logic [23:0] cp_r;
+  logic [15:0] ntx_r, tx;                    // 每列 tile 數 / 目前 tile 在列內的位置
+  logic [31:0] rowb, tb, cb, xa;             // 目前輸出列 (ox0 = 0) / 目前 tile / 目前通道 / 目前視窗的起點 byte 位址
+  logic [15:0] kf_left, kg_left;             // 尚未讀視窗涵蓋的 k 步數 / 尚未產生的 k 步數
+  logic [2:0][511:0] wl;                     // 視窗 line (wl[0] = 起點所在的 line)
+  logic [1:0]  rl;                           // 下一個要讀的視窗 line
+  logic        f_ok;                         // 視窗已讀齊, 等移入位移器
+  logic [WB*8-1:0] wsh;                      // 位移器: byte 0 = 目前 kw 的 j = 0
+  logic [2:0]  g_left;                       // 位移器還要產生的 k 步數
+  logic [SW-1:0] bs;                         // 產生中的 B 項內的 k 步
+  logic        cv_rq, cv_gv, cv_mv, cv_push; // 視窗讀取請求 / 產生一步 / 移入位移器 / 產生的項完成
+  logic [25:0] cv_ln;                        // 視窗讀取的 line
+  logic [N-1:0][7:0] cv_vec;                 // 產生的 B 向量
+  logic [25:0] b_ln;                         // B 讀取軌的 line
   logic [511:0] wr_d;                        // 本次寫回的 line
 
   // ---------------- npu_mma ----------------
@@ -181,28 +214,88 @@ module npu_gemm_cu
   if (RP == 2) begin : g_rp2
     // A 埠 (埠 0, 與寫回器的讀取共用) / B 埠 (埠 1) 各自獨立
     assign a_req = run && !a_spm && (fa != '0) && (a_cnt != (PW+1)'(PF));
-    assign b_req = run && (fb != '0) && (b_cnt != (PW+1)'(PF));
+    assign b_req = cv_r ? cv_rq : run && (fb != '0) && (b_cnt != (PW+1)'(PF));
     assign f_rq0 = a_req; assign f_ln0 = a_ptr;
     assign rd_req  = {b_req, w_sel || a_req};
-    assign rd_line = {b_ptr, w_sel ? w_line : a_ptr};
+    assign rd_line = {b_ln, w_sel ? w_line : a_ptr};
     assign a_gnt = g0f; assign b_gnt = rd_gnt[1];
     assign a_dat = rd_data[0]; assign b_dat = rd_data[1];
   end else begin : g_rp1
     // 單一埠: A、B 輪流 (f_b); 讀 B 時對應的 A 已在緩衝 (b_cnt < a_cnt <= PF), 不會溢位。
     // A 來自 scratchpad 時埠只讀 B (有空槽就讀)
-    logic f_b;                               // 0: 下一次讀 A, 1: 下一次讀 B
-    assign a_req = run && !a_spm && !f_b && (fa != '0) && (a_cnt != (PW+1)'(PF));
-    assign b_req = run && (fb != '0) && (a_spm ? (b_cnt != (PW+1)'(PF)) : f_b);
-    assign f_rq0 = a_req || b_req; assign f_ln0 = (a_spm || f_b) ? b_ptr : a_ptr;
+    // 卷積: A 可讀且 (上次讀的是 A 以外 / B 不需讀) 時讀 A, 否則讀視窗; 未拿到 grant 的請求 (lk_f) 維持原選擇
+    logic f_b;                               // 0: 下一次讀 A, 1: 下一次讀 B (卷積: 優先讀 B)
+    logic sel_q;                             // 上一拍的選擇
+    wire  a_rq1 = run && !a_spm && (fa != '0) && (a_cnt != (PW+1)'(PF));
+    wire  sel_b = !cv_r ? (a_spm || f_b) : lk_f ? sel_q : (cv_rq && (f_b || !a_rq1));
+    assign a_req = a_rq1 && (cv_r ? !sel_b : !f_b);
+    assign b_req = cv_r ? (cv_rq && sel_b) : run && (fb != '0) && (a_spm ? (b_cnt != (PW+1)'(PF)) : f_b);
+    assign f_rq0 = a_req || b_req; assign f_ln0 = sel_b ? b_ln : a_ptr;
     assign rd_req  = w_sel || f_rq0;
     assign rd_line = w_sel ? w_line : f_ln0;
-    assign a_gnt = g0f && !a_spm && !f_b; assign b_gnt = g0f && (a_spm || f_b);
+    assign a_gnt = g0f && !sel_b; assign b_gnt = g0f && sel_b;
     assign a_dat = rd_data[0]; assign b_dat = rd_data[0];
     always_ff @(posedge clk or negedge rst_n)
-      if (!rst_n) f_b <= 1'b0;
-      else if (mma_start) f_b <= 1'b0;
-      else if (g0f) f_b <= ~f_b;
+      if (!rst_n) begin f_b <= 1'b0; sel_q <= 1'b0; end
+      else begin
+        sel_q <= sel_b;
+        if (mma_start) f_b <= 1'b0;
+        else if (g0f) f_b <= cv_r ? !sel_b : ~f_b;
+      end
   end
+  // ---------------- 卷積: 視窗讀取 + 位移器 ----------------
+  wire [7:0] cv_w   = (s2_r ? 8'(2 * (N - 1)) : 8'(N - 1)) + 8'(kw_r);      // 視窗寬 W (byte)
+  wire [7:0] cv_e   = 8'(xa[5:0]) + cv_w - 8'd1;                           // 視窗最後一個 byte 相對於 wl[0] 的位置
+  wire [1:0] cv_nl  = cv_e[7:6];                                           // 視窗 line 數 - 1
+  assign cv_rq   = run && cv_r && (kf_left != '0) && !f_ok;
+  assign cv_ln   = xa[31:6] + 26'(rl);
+  assign b_ln    = cv_r ? cv_ln : b_ptr;
+  assign cv_gv   = run && cv_r && (g_left != '0) && (b_cnt != (PW+1)'(PF));
+  assign cv_mv   = run && f_ok && (g_left == '0 || (cv_gv && g_left == 3'd1));
+  assign cv_push = cv_gv && (bs == SW'(SPL - 1) || kg_left == 16'd1);
+  for (genvar j = 0; j < N; j++) begin : g_cvec
+    assign cv_vec[j] = s2_r ? wsh[16 * j +: 8] : wsh[8 * j +: 8];
+  end
+  wire [3*512-1:0] cv_sh = wl >> {xa[5:0], 3'b0};
+  wire [31:0] cv_rs = s2_r ? {11'd0, rp_r, 1'b0} : {12'd0, rp_r};          // 一個輸出列的輸入列距 (S·rp)
+  wire        cv_wrap = (17'(tx) + 17'd1 >= 17'(ntx_r));                  // 目前 tile 是輸出列的最後一個
+  wire [31:0] cv_tb = cv_wrap ? rowb + cv_rs : tb + (s2_r ? 32'(2 * N) : 32'(N));   // 下一個 tile 的起點
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      cv_r <= 1'b0; s2_r <= 1'b0; kh_r <= '0; kw_r <= '0; khc <= '0; rp_r <= '0; cp_r <= '0; ntx_r <= '0; tx <= '0;
+      rowb <= '0; tb <= '0; cb <= '0; xa <= '0; kf_left <= '0; kg_left <= '0; wl <= '0; rl <= '0; f_ok <= 1'b0;
+      wsh <= '0; g_left <= '0; bs <= '0;
+    end else if (fst == F_IDLE && cmd_valid) begin
+      cv_r <= cmd_cv; s2_r <= cmd_s2; kh_r <= cmd_kh; kw_r <= cmd_kw; rp_r <= cmd_rp; cp_r <= cmd_cp; ntx_r <= cmd_ntx;
+      tx <= '0; rowb <= cmd_xb; tb <= cmd_xb; cb <= cmd_xb; xa <= cmd_xb; khc <= '0;
+      kf_left <= cmd_k; kg_left <= cmd_k; rl <= '0; f_ok <= 1'b0; g_left <= '0; bs <= '0;
+    end else if (fst == F_NXT) begin
+      tx <= cv_wrap ? '0 : tx + 1'b1;
+      if (cv_wrap) rowb <= rowb + cv_rs;
+      tb <= cv_tb; cb <= cv_tb; xa <= cv_tb; khc <= '0;
+      kf_left <= k_cmd; kg_left <= k_cmd; rl <= '0; f_ok <= 1'b0; g_left <= '0; bs <= '0;
+    end else begin
+      // 視窗讀取 (B 讀取軌的 grant)
+      if (b_gnt && cv_r) begin
+        wl[rl] <= b_dat;
+        if (rl == cv_nl) begin rl <= '0; f_ok <= 1'b1; end else rl <= rl + 1'b1;
+      end
+      // 產生
+      if (cv_gv) begin
+        wsh <= wsh >> 8; g_left <= (kg_left == 16'd1) ? '0 : g_left - 1'b1; kg_left <= kg_left - 1'b1;
+        bs <= cv_push ? '0 : bs + 1'b1;
+      end
+      // 移入位移器 (優先於產生的右移), 下一個視窗: kh + 1, 或下一個通道
+      if (cv_mv) begin
+        wsh <= cv_sh[WB*8-1:0]; f_ok <= 1'b0;
+        g_left <= (kf_left < 16'(kw_r)) ? 3'(kf_left) : kw_r;
+        kf_left <= (kf_left < 16'(kw_r)) ? '0 : kf_left - 16'(kw_r);
+        if (khc + 1'b1 >= kh_r) begin khc <= '0; cb <= cb + 32'(cp_r); xa <= cb + 32'(cp_r); end
+        else begin khc <= khc + 1'b1; xa <= xa + 32'(rp_r); end
+      end
+    end
+  end
+
   assign wr_req    = (wst == W_WR);
   assign wr_line   = c_ptr;
   // 累加: 逐 32 bit 相加 (模 2^32)
@@ -238,10 +331,10 @@ module npu_gemm_cu
   wire feed_last = feed && mma_in_last;
   assign feeding = feed;
   wire pop  = feed && (step == SW'(SPL - 1) || mma_in_last);
-  wire push = b_gnt;                         // 一項的 B 到齊 (RP = 1 時即完成一項)
+  wire push = cv_r ? cv_push : b_gnt;        // 一項的 B 到齊 (RP = 1 時即完成一項; 卷積: 產生完一項)
   wire out_fire = mma_out_valid && mma_out_ready;
   // 寫回器取得下一個 tile: 有等待輸出的 tile 且寫回器閒置或本拍完成握手
-  // v6.4: 或非最後 tile 的最後一個 line 寫完 (t_end; 直接接著寫下一個 tile, 不經 W_IDLE)
+  // v6.3.18: 或非最後 tile 的最後一個 line 寫完 (t_end; 直接接著寫下一個 tile, 不經 W_IDLE)
   logic w_fin;                               // 本拍寫的是 tile 的最後一個 line
   wire t_end = (wst == W_WR) && wr_gnt && w_fin && !f_w;
   wire take = pend && (wst == W_IDLE || (wst == W_DONE && done_ready) || t_end);
@@ -301,7 +394,9 @@ module npu_gemm_cu
       if (s_rq) begin s_q <= spm[s_idx]; fa <= fa - 1'b1; end
       if (a_gnt || s_rq) s_idx <= s_idx + 1'b1;
       s_inf <= s_rq;
-      if (b_gnt) begin buf_b[wb] <= b_dat; wb <= wb + 1'b1; b_ptr <= b_ptr + 1'b1; fb <= fb - 1'b1; end
+      if (b_gnt && !cv_r) begin buf_b[wb] <= b_dat; wb <= wb + 1'b1; b_ptr <= b_ptr + 1'b1; fb <= fb - 1'b1; end
+      if (cv_gv) buf_b[wb][bs * N * 8 +: N * 8] <= cv_vec;                     // 卷積: 寫進空槽 wb 的第 bs 步
+      if (cv_push) wb <= wb + 1'b1;
       // 餵入器
       if (feed) begin
         k_left <= k_left - 1'b1;
@@ -309,7 +404,7 @@ module npu_gemm_cu
       end
       if (pop) rptr <= rptr + 1'b1;
       a_cnt <= a_cnt + (PW+1)'(a_gnt || s_inf) - (PW+1)'(pop);
-      b_cnt <= b_cnt + (PW+1)'(b_gnt) - (PW+1)'(pop);
+      b_cnt <= b_cnt + (PW+1)'(push) - (PW+1)'(pop);
       // 輸入端
       unique case (fst)
         F_IDLE: if (cmd_valid) begin
@@ -332,8 +427,7 @@ module npu_gemm_cu
           t_left <= t_left - 1'b1; a_spm <= u_spm; s_idx <= '0;
           fst <= F_RUN;
         end
-        default: ;                           // 2'd3 不可達
-      endcase
+      endcase                                // 2'd3 不使用
       // 等待輸出: 最後一步餵入時移入 (此時 npu_mma 輸出端閒置 → 前一個 tile 已被寫回器取走, pend = 0)
       if (feed_last) begin c_pend <= c_cmd; t_pend <= t_cmd; x_pend <= x_cmd; m_pend <= m_cmd; p_pend <= p_cmd; s_pend <= s_cmd; f_pend <= (t_left == '0); pend <= 1'b1; end
       else if (take) pend <= 1'b0;

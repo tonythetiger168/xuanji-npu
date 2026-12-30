@@ -28,6 +28,13 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   input logic have, a_req, b_req, a_gnt, b_gnt,
   input logic feed, pop, push,
   input logic run_a, t_end, w_fin,
+  // v6.3.18 卷積
+  input logic cmd_cv, cmd_s2, cv_r, s2_r, cv_rq, cv_gv, cv_mv, cv_push, f_ok, cv_wrap,
+  input logic [2:0] cmd_kh, cmd_kw, kw_r, g_left,
+  input logic [15:0] kf_left, kg_left,
+  input logic [$clog2(64 / N)-1:0] bs,
+  input logic [1:0] rl, cv_nl,
+  input logic [25:0] cv_ln,
   input logic mma_busy, mma_in_idle, mma_in_valid, mma_in_last, mma_in_ready, mma_out_valid, mma_out_ready
 );
   localparam int SPL = 64 / N;
@@ -42,6 +49,7 @@ module npu_gemm_cu_sva #(parameter int N = 8,
 
   // 環境假設: K >= 1
   m_k_nonzero:   assume property (cmd_valid && cmd_ready |-> cmd_k != 0);
+  m_cv_kern:     assume property (cmd_valid && cmd_ready && cmd_cv |-> cmd_kh != 0 && cmd_kw != 0);   // 卷積: Kh / Kw 1..7
 
   a_ready_idle:  assert property (cmd_ready == (fst == F_IDLE));
   a_mma_idle:    assert property (fst == F_IDLE |-> mma_in_idle);        // 新命令開始時 npu_mma 輸入端必在 idle
@@ -83,20 +91,20 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   a_trk_gnt:     assert property ((a_gnt |-> a_req) and (b_gnt |-> b_req));
   // 緩衝: 不溢位、不在空時取用; 餵資料時 npu_mma 必就緒
   a_cnt_max:     assert property (a_cnt <= (PW+1)'(PF) && b_cnt <= (PW+1)'(PF));
-  a_no_overflow: assert property ((a_cnt == (PW+1)'(PF) |-> !a_req) and (b_cnt == (PW+1)'(PF) |-> !b_req));
+  a_no_overflow: assert property ((a_cnt == (PW+1)'(PF) |-> !a_req) and (b_cnt == (PW+1)'(PF) && !cv_r |-> !b_req));   // 卷積: 視窗讀進 wl, 不佔緩衝
   // npu_mma 在輸入 RUN 時就緒, 除了最後一步要等前一個 tile 輸出完
   a_feed_ready:  assert property (mma_in_valid && !mma_in_last |-> mma_in_ready);
   a_pop_nonempty: assert property (pop |-> have);
   a_have:        assert property (have == (a_cnt != 0 && b_cnt != 0));
   // line 帳: 剩餘 k 步 (從緩衝頭的 step 起) 所需的 line 數 = 該軌未讀 line 數 + 該軌緩衝內項數 (A / B 各自成立)
   a_line_acct:   assert property (fst == F_RUN |-> (32'(k_left) + 32'(step) + SPL - 1) / SPL == 32'(fa) + 32'(a_cnt) + 32'(s_inf)
-                                                && (32'(k_left) + 32'(step) + SPL - 1) / SPL == 32'(fb) + 32'(b_cnt));
+                                                && (cv_r || (32'(k_left) + 32'(step) + SPL - 1) / SPL == 32'(fb) + 32'(b_cnt)));
   if (RP == 1) begin : g_share
     // 共用埠: A、B 交替, A 最多領先 B 一項
-    a_alt:       assert property (!a_spm |-> a_cnt == b_cnt || a_cnt == b_cnt + 1'b1);
+    a_alt:       assert property (!a_spm && !cv_r |-> a_cnt == b_cnt || a_cnt == b_cnt + 1'b1);
   end
   a_k_left:      assert property (fst == F_RUN |-> k_left != 0);
-  // ---- 多 tile + scratchpad (v6.4) ----
+  // ---- 多 tile + scratchpad (v6.3.18) ----
   a_nxt_once:    assert property (fst == F_NXT |=> fst == F_RUN);           // F_NXT 恰一拍
   a_nxt_from:    assert property (fst == F_NXT |-> $past(feed_last) && $past(t_left) != 0);
   a_last_tile:   assert property (feed_last && t_left == 0 |=> fst == F_IDLE);
@@ -110,7 +118,32 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   a_spm_cnt:     assert property (32'(a_cnt) + 32'(s_inf) <= PF);
   // 取線器讀的 line = 該軌的指標 (A 來自 scratchpad 時埠上的取線請求必是 B)
   a_a_line:      assert property (a_gnt |-> rd_line[0] == a_ptr);
-  a_b_line:      assert property (b_gnt |-> rd_line[RP-1] == b_ptr);
+  a_b_line:      assert property (b_gnt |-> rd_line[RP-1] == (cv_r ? cv_ln : b_ptr));
+  // ---- 卷積 (v6.3.18) ----
+  // k 步帳: 剩餘要餵的項數 = 緩衝內 + 尚未產生完的項 (含產生中的 bs 步); 尚未產生 = 未讀視窗涵蓋 + 位移器內
+  a_cv_acct:     assert property (fst == F_RUN && cv_r |-> (32'(k_left) + 32'(step) + SPL - 1) / SPL
+                                                         == 32'(b_cnt) + (32'(kg_left) + 32'(bs) + SPL - 1) / SPL);
+  a_cv_kacct:    assert property (fst == F_RUN && cv_r |-> kg_left == kf_left + 16'(g_left));
+  a_cv_only:     assert property (!cv_r |-> !cv_rq && !cv_gv && !f_ok && g_left == '0);
+  a_cv_breq:     assert property (cv_r && b_req |-> cv_rq);
+  a_cv_room:     assert property (cv_gv |-> b_cnt != (PW+1)'(PF));
+  a_cv_rl:       assert property (cv_rq |-> rl <= cv_nl);
+  a_cv_glim:     assert property (g_left <= kw_r);
+  a_cv_end:      assert property (feed_last && cv_r |-> kg_left == '0 && kf_left == '0 && !f_ok);
+  a_cv_bs:       assert property (cv_r && fst == F_RUN && bs != '0 |-> kg_left != '0);   // 產生中的項必會補滿或結束
+  c_cv_nl1:      cover property (cv_mv && cv_nl == 2'd0);
+  c_cv_nl2:      cover property (cv_mv && cv_nl == 2'd1);
+  if (N == 32) begin : g_cv3
+    c_cv_nl3:    cover property (cv_mv && cv_nl == 2'd2);                   // 視窗跨 3 個 line (只有 N = 32 的 W 夠寬)
+  end
+  c_cv_b2b:      cover property (cv_mv && cv_gv);                           // 視窗之間不留空拍
+  c_cv_full:     cover property (cv_r && f_ok && g_left != '0 && b_cnt == (PW+1)'(PF));   // 緩衝滿, 讀齊的視窗等待
+  c_cv_trunc:    cover property (cv_mv && kf_left < 16'(kw_r));             // K 不是 Kw 的倍數: 最後一個視窗只用前段
+  c_cv_wrap:     cover property (fst == F_NXT && cv_r && cv_wrap);          // 換輸出列
+  c_cv_nowrap:   cover property (fst == F_NXT && cv_r && !cv_wrap);
+  c_cv_spm:      cover property (cv_gv && a_spm);
+  c_cv_a:        cover property (cv_r && a_gnt && cv_rq);                   // 共用埠 / A 埠: 讀 A 時視窗也在等
+  c_cv_part:     cover property (cv_push && bs != (($clog2(64 / N))'(SPL - 1)));   // tile 最後一項不滿
   c_nxt:         cover property (fst == F_NXT);
   c_nxt_spm:     cover property (fst == F_NXT && u_spm);
   logic f_rq_spm;                                                           // 目前輸入端的命令要求 scratchpad
@@ -235,6 +268,13 @@ module npu_gemm_cu_sva #(parameter int N = 8,
     cp_acc:  coverpoint x_w;
     cp_mx:   coverpoint m_w;
   endgroup
+  covergroup cg_cv @(posedge clk iff (rst_n && cv_mv));
+    cp_nl: coverpoint cv_nl { bins nl[] = {[0:((N == 32) ? 2 : 1)]}; }
+    cp_s2: coverpoint s2_r;
+    cp_kw: coverpoint kw_r { bins kw[] = {[1:7]}; }
+    x_s_kw: cross cp_s2, cp_kw;
+  endgroup
+  cg_cv  u_cg_cv  = new;
   cg_fp  u_cg_fp  = new;
   cg_cmd u_cg_cmd = new;
   cg_buf u_cg_buf = new;
