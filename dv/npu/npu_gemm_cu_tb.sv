@@ -438,11 +438,14 @@ module npu_gemm_cu_tb #(parameter int N = 8);
       // 長命令執行中不準備下一個 (它用整個記憶體)
       if (!has && t < ncmds + 2 && gap == 0 && !(q.size() != 0 && q[$].whole)) begin
         int k;                                         // initial 內帶初值的區域變數是 static: 分開賦值
+        int lk_miss;
         bit serial;
         bit mt;
         k = pick_k(t);
-        dir_lk = (t >= 2 && t < 2 + DIRN);
-        dmode = !dir_lk ? -1 : (N < 8 && (t - 2) % 3 == 2) ? 0 : (t - 2) % 3;
+        // 定向段: 命令 2 .. 2+DIRN-1 輪流 MX / 累加 / FP8 輸出; 之後若還有狀態沒命中, 延長 (最多到 2+4*DIRN) 並只出缺的種類
+        lk_miss = (n_lkg[5] == 0) ? 0 : (N >= 8 && n_lkg[6] == 0) ? 2 : (n_lkg[4] == 0) ? 1 : -1;
+        dir_lk = (t >= 2) && (t < 2 + DIRN || (t < 2 + 4 * DIRN && lk_miss >= 0));
+        dmode = !dir_lk ? -1 : (t >= 2 + DIRN) ? lk_miss : (N < 8 && (t - 2) % 3 == 2) ? 0 : (t - 2) % 3;
         mt = (t >= 2) && (ur(0, 2) == 0);
         // 串行多 tile: K 含 scratchpad 容量邊界 (2048 / 2049) 與超過容量
         if (mt && ur(0, 2) == 0) case (ur(0, 3))
