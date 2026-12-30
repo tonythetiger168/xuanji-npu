@@ -1595,7 +1595,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     $display("NPUSS: XGEMM with output format (BF16 / FP8) %0d", n_xof);
     $display("NPUSS: N=%0d NCU=%0d NB=%0d seed=%0d batches=%0d cmds=%0d (KV %0d MOE %0d XGEMM %0d (multi-tile %0d conv %0d) XDMA %0d (transpose %0d: 1/2/4 B %0d/%0d/%0d) XCMD-NOP %0d) resets=%0d errors=%0d",
              N, NCU, NB, seed, n_batch, n_cmds, n_kv, n_moe, n_xg, n_xg_mt, n_xcv, n_xd, n_xtr, n_xtr_e[0], n_xtr_e[1], n_xtr_e[2], n_xnop, n_rst, n_err);
-    if (n_batch >= 20 && (n_xg == 0 || n_xg_mt == 0 || n_xnop == 0 || n_xd == 0 || n_xtr == 0)) begin $display("ERROR: XCMD not exercised"); n_err++; end
+    if (n_batch >= 20 && (n_xg == 0 || n_xg_mt == 0 || n_xnop == 0 || n_xd == 0 || n_xtr == 0 || (N >= 8 && n_xof == 0))) begin $display("ERROR: XCMD not exercised"); n_err++; end
     if (n_err == 0) $display("TB PASS"); else $display("TB FAIL");
     $finish;
   end
