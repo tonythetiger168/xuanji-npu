@@ -644,7 +644,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
   // 多半是 XGEMM (nt 0..5、B tile 位移含 0 與重疊、scratchpad 隨機); 偶爾 XDMA / 未知 xop / K = 0 / cv = 1 (→ NOP)。
   // C tile 與 A、所有 B tile、比例 line 不重疊 (同一命令內的 tile 依序寫回, 但下一個 tile 的 A / B 讀取與前一個的寫回重疊)
   int unsigned x_ext = 32'hEE00_0000;
-  int x_dir = 0;                        // > 0: 定向 XCMD (每次減 1), 依 x_dir % 4: 轉置列數不是 N 的倍數 / 總 line 數過大 / 合法轉置 / 多 tile XGEMM
+  int x_dir = 0;                        // > 0: 定向 XCMD (每次減 1), 依 x_dir % 4: 不合法轉置 (列數不是 N 的倍數; x_dir = 4 為元素大小 3) / 總 line 數過大 / 合法轉置 / 多 tile XGEMM
   function automatic void gen_xcmd(logic [7:0] id0, logic [7:0] id1, int p_wt, output npu_tile_cmd_t c0, output npu_tile_cmd_t c1);
     logic [511:0] d;
     logic [25:0] pl;
@@ -693,16 +693,16 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       int n0, n1, n2, m;
       bit st, tr;
       logic [31:0] eb;
-      st = rnd(45); tr = rnd(35); if (x_dir > 0) tr = (x_dir % 4 != 1);
+      st = rnd(45); tr = rnd(35); if (x_dir > 0) begin tr = (x_dir % 4 != 1); if (tr) st = (x_dir % 8 == 2); end
       n0 = rnd(20) ? 1 : ur(1, 4); n2 = tr ? (rnd(90) ? 1 : 2) : (rnd(40) ? 1 : ur(2, 3)); if (x_dir > 0) n2 = 1;
-      n1 = tr ? (rnd(90) ? N * ur(1, 2) : N + 1) : ur(1, 5); if (x_dir > 0 && tr) n1 = (x_dir % 4 == 0) ? N * ur(1, 2) + ur(1, N - 1) : N;
+      n1 = tr ? (rnd(90) ? N * ur(1, 2) : N + 1) : ur(1, 5); if (x_dir > 0 && tr) n1 = (x_dir % 4 == 0 && x_dir != 4) ? N * ur(1, 2) + ur(1, N - 1) : N;
       d = {16{$urandom()}};
       d[7:0] = 8'd1; d[8] = st; d[10:9] = (!st && rnd(40)) ? 2'(ur(1, 3)) : 2'd0; if (tr) d[10:9] = rnd(92) ? 2'(ur(0, 2)) : 2'd3;
       d[11] = tr; m = (d[10:9] != 0 && !st && !tr) ? 2 : 1;
       d[96 +: 16] = (n0 == 1 && rnd(50)) ? 16'd0 : 16'(n0); d[112 +: 16] = (n1 == 1 && rnd(50)) ? 16'd0 : 16'(n1);
       d[160 +: 32] = {16'($urandom()), (n2 == 1 && rnd(50)) ? 16'd0 : 16'(n2)};
       if (rnd(4) || (x_dir > 0 && x_dir % 4 == 1)) begin d[96 +: 16] = 16'(ur(300, 2000)); d[112 +: 16] = 16'(ur(300, 2000)); end   // 總 line 數過大 → NOP
-      if (x_dir > 0 && tr) d[10:9] = 2'(x_dir % 3);          // 定向轉置: 元素 1 / 2 / 4 byte 都有
+      if (x_dir > 0 && tr) d[10:9] = (x_dir == 4) ? 2'd3 : 2'(x_dir % 3);   // 定向轉置: 元素 1 / 2 / 4 byte (LD / ST), x_dir = 4: 元素大小 3 (NOP)
       if (x_dir > 0) x_dir--;
       case (ur(0, 4)) 0: d[128 +: 32] = 32'(n0); 1: d[128 +: 32] = 32'(ur(0, n0)); 2: d[128 +: 32] = 32'd0; default: d[128 +: 32] = 32'(n0 + ur(1, 8)); endcase
       d[192 +: 32] = rnd(20) ? 32'(ur(0, 3)) : 32'(n1) * d[128 +: 32] + 32'(ur(0, 9));
@@ -1558,7 +1558,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       pl.delete(); pl.push_back(pr == 5 ? 7 : pr); if (b == 13) pl.push_back(5); if (b == 3) pl.push_back(6);
       foreach (pl[i]) fill_all(pl[i]);
     end else begin
-      if (b == 11) x_dir = 12;                      // 定向: 不合法的 XDMA 描述子 (轉置列數 / 總 line 數) 必須當 NOP
+      if (b == 11) x_dir = 16;                      // 定向: 不合法的 XDMA 描述子 (轉置列數 / 總 line 數) 必須當 NOP
       batch((b % 5 == 0) ? 1 + ur(0, 3) : ur(nc / 2, nc), b == 1 && !$test$plusargs("no_big"));
       x_dir = 0;
     end
