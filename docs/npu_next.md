@@ -231,7 +231,7 @@ subsystem CRV: 隨機 N 的倍數列數、n0、es1、LD 後以一般 GEMM 驗證
 
 ### 6.1c pyuvm (UVM) 環境: GEMM CU
 
-除了 SV 測試平台, `npu_gemm_cu` 另有一套 pyuvm 環境 (cocotb 2.1 + pyuvm 5.0 + Verilator, `dv/uvm/gemm_cu/`), 以獨立撰寫的 Python 參考模型 (`gemm_ref.py`, 有理數精確運算) 比對; 結構 / SVA / 功能 coverage 只靠這套環境就要求 100% (`dv/scripts/run_uvm_gemm_cu.sh <nano|x1|pro>`)。
+除了 SV 測試平台, `npu_gemm_cu` 另有一套 pyuvm 環境 (cocotb 2.1 + pyuvm 5.0 + Verilator, `dv/uvm/gemm_cu/`), 以獨立撰寫的 Python 參考模型 (`gemm_ref.py`, 有理數精確運算) 比對; 結構 / SVA / 功能 coverage 只靠這套環境就要求 100% (`dv/scripts/run_uvm_gemm_cu.sh <npu0|npu1|npu4|...>`)。
 
 | 項目 | 內容 |
 |---|---|

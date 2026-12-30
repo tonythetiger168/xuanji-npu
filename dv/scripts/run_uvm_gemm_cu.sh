@@ -3,11 +3,11 @@
 #   SVA / 功能 coverage: dv/npu/npu_gemm_cu_sva.sv (bind, 與 SV 測試平台共用); FSM: dv/scripts/gen_fsm_cov.py (pyslang) 產生的 cover。
 #   報告: line / branch / expr / toggle / fsm_state / fsm_arc + covergroup + SVA cover, 套用 dv/npu/waivers.txt + waivers_<cfg>.txt。
 # 需求: pip install cocotb==2.1.* pyuvm==5.0.* pyslang==12.1.0
-# 用法: dv/scripts/run_uvm_gemm_cu.sh <nano|x1|pro> [seeds=4] [cmds=120]   (RESUME=1: 保留建置, 原始碼未變不重建)
+# 用法: dv/scripts/run_uvm_gemm_cu.sh <npu0|npu1|npu4|...> [seeds=4] [cmds=120]   (RESUME=1: 保留建置, 原始碼未變不重建)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 . dv/scripts/npu_cfg.sh
-CFG=${1:-x1}; NS=${2:-4}; NC=${3:-120}
+CFG=${1:-npu1}; NS=${2:-4}; NC=${3:-120}
 npu_cfg "$CFG"
 B=$PWD/build/uvm_gemm_cu_$CFG; [ "${RESUME:-0}" = 1 ] || rm -rf "$B"; mkdir -p "$B"; rm -f "$B"/cov_*.dat
 RTL="rtl/common/npu_pkg.sv rtl/common/clock_gate.sv rtl/fp/fp_from_int.sv rtl/fp/fp_add.sv rtl/fp/fp_narrow.sv rtl/fp/fp_small_enc.sv
