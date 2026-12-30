@@ -60,6 +60,126 @@ def topk_stream(r, lines):
     return p
 
 
+def f32(x):
+    """Python float → 最接近的 FP32 位元 (溢位 → inf)。"""
+    try:
+        return struct.unpack('<I', struct.pack('<f', x))[0]
+    except OverflowError:
+        return 0xFF800000 if x < 0 else 0x7F800000
+
+
+def u2f(u): return struct.unpack('<f', struct.pack('<I', u))[0]
+
+
+def fp8_vals(fmt):
+    """FP8 格式所有有限非負值 (依碼排序)。"""
+    e, m, bias, maxc, _ = V.ENC8[fmt]
+    out = []
+    for c in range(maxc + 1):
+        ex, fr = c >> m, c & ((1 << m) - 1)
+        out.append(fr * 2.0 ** (1 - bias - m) if ex == 0 else (1 + fr / 2 ** m) * 2.0 ** (ex - bias))
+    return out
+
+
+def q8_words(r, fmt, X):
+    """FP8 量化的邊界值 (已乘上比例 2^(X-127)): 格點、相鄰格點的中點 (平手) 及其上下一個 FP32、超過最大值、次正規區。"""
+    vals = fp8_vals(fmt)
+    sc = 2.0 ** (X - 127)
+    out = []
+    for _ in range(32):
+        k = r.randint(0, len(vals) - 1)
+        x = vals[k] if r.random() < 0.3 else (vals[k] + vals[k + 1]) / 2 if k + 1 < len(vals) else vals[-1] * r.choice([1.03, 1.07, 2, 1e6])
+        w = f32(x * sc)
+        if w not in (0x7F800000, 0xFF800000) and w & 0x7F800000:
+            w += r.choice([0, 0, 0, 1, -1])                   # 中點 ± 1 ulp
+        out.append(w | (r.getrandbits(1) << 31))
+    return out
+
+
+def fma_words(r):
+    """FMA 的 (a, b, c) 三組 lane: c ≈ −a·b (大量消去)、指數相距很遠、接近下溢 / 溢位、隨機。"""
+    A, B, C = [], [], []
+    for _ in range(16):
+        k = r.randint(0, 5)
+        a = (r.getrandbits(1) << 31) | (r.randint(1, 254) << 23) | r.getrandbits(23)
+        b = (r.getrandbits(1) << 31) | (r.randint(1, 254) << 23) | r.getrandbits(23)
+        if k <= 1:                                            # 有效位數相近, 相加後大量消去
+            a = (a & 0x807FFFFF) | (r.randint(80, 170) << 23)
+            b = (b & 0x807FFFFF) | (r.randint(80, 170) << 23)
+            p = u2f(a) * u2f(b)
+            c = f32(-p)
+            c = (c + r.randint(-3, 3)) & 0xFFFFFFFF if k == 0 else c ^ r.getrandbits(r.randint(1, 23))
+        elif k == 2:                                          # 指數相距 0..80
+            c = (r.getrandbits(1) << 31) | (max(1, min(254, ((a >> 23) & 0xFF) + ((b >> 23) & 0xFF) - 127
+                                                           + r.randint(-80, 80))) << 23) | r.getrandbits(23)
+        elif k == 3:                                          # 乘積在 FP32 正規範圍邊緣
+            ea = r.randint(1, 254)
+            eb = max(1, min(254, r.choice([127 + 1 - ea + 126, 254 + 127 - ea]) + r.randint(-2, 2) - 126 + 0))
+            a = (a & 0x807FFFFF) | (ea << 23)
+            b = (b & 0x807FFFFF) | (eb << 23)
+            c = r.choice([0, 0x80000000, 0x00800000, 0x80800000, 0x7F7FFFFF, rnd_word(r)])
+        elif k == 4:
+            a, b, c = rnd_word(r), rnd_word(r), rnd_word(r)
+        else:
+            c = r.getrandbits(32)
+        A.append(a); B.append(b); C.append(c)
+    return A, B, C
+
+
+def line_of(words):
+    return sum((w & 0xFFFFFFFF) << (32 * i) for i, w in enumerate(words))
+
+
+def train_seq(r, mem0, mem, nxt):
+    """訓練指令的導向序列 (資料放在新的 L2 line, 先 LD 再運算): FMA 消去、FP8 量化邊界、CMP / SEL、亂數 / 隨機捨入。"""
+    p = []
+    def put(words):
+        ln = nxt[0]; nxt[0] += 1
+        mem0[ln] = mem[ln] = line_of(words)
+        return ln
+    k = r.randint(0, 3)
+    if k == 0:
+        A, B, C = fma_words(r)
+        la, lb, lc = put(A), put(B), put(C)
+        p += [V.enc('LD', vd=1, line=la), V.enc('LD', vd=2, line=lb), V.enc('LD', vd=3, line=lc),
+              V.enc('FMA', fn=r.randint(0, 3), vd=3, va=1, vb=2)]
+    elif k == 1:
+        fmt = r.choice(['E4M3', 'E5M2'])
+        X = r.choice([r.randint(110, 145), r.randint(110, 145), 127, 1, 254])
+        sw = q8_words(r, fmt, X)
+        la, lb = put(sw[:16]), put(sw[16:])
+        contig = r.random() < 0.5
+        if contig:                                            # 32 個元素共用 byte 0
+            p.append(V.enc('SPLAT', vd=4, imm=X * 0x01010101))
+            imm = 4
+        else:                                                 # 每列一個比例 (只有部分 lane 用 X, 其他比例不同)
+            g = r.randint(0, 3)
+            bs = [X] + [max(0, min(254, X + r.randint(-3, 3))) if r.random() < 0.5 else X for _ in range(3)]
+            p.append(V.enc('SPLAT', vd=4, imm=bs[0] | bs[1] << 8 | bs[2] << 16 | bs[3] << 24))
+            imm = g
+        part = r.getrandbits(3) & 6
+        p += [V.enc('LD', vd=1, line=la), V.enc('LD', vd=2, line=lb),
+              V.enc('ST', fn=V.ST_FMT[fmt], vd=4, va=1, vb=2, part=part, imm=imm, line=0),
+              V.enc('ST', fn=V.ST_FMT[fmt], vd=4, va=2, vb=1, part=part | 1, imm=imm, line=nxt[0])]
+        nxt[0] += 1
+    elif k == 2:
+        same = r.random() < 0.3
+        p += [V.enc('LD', vd=1, line=r.choice(list(mem0))), V.enc('SPLAT', vd=2, imm=rnd_word(r))]
+        for fn in r.sample(range(7), 4):
+            p.append(V.enc('CMP', fn=fn, vd=r.choice([3, 5]), va=1, vb=1 if same else 2, imm=r.choice([8, 15, 0, 200])))
+        p.append(V.enc('CMP', fn=0, vd=5, va=2, vb=1))
+        p.append(V.enc('CMP', fn=3, vd=5, va=1, vb=2))                     # SEL 用 CMP 的 mask
+    else:
+        if r.random() < 0.2:                                  # 種子 = K (SEED 結果為 0 → 改用 K), 部分 lane
+            p += [V.enc('LD', vd=1, line=put([V.RNG_K[i] if r.random() < 0.5 else r.getrandbits(32) for i in range(16)]))]
+        else:
+            p += [V.enc('LD', vd=1, line=r.choice(list(mem0)))]
+        if r.random() < 0.5:
+            p.append(V.enc('RNG', fn=1, va=r.choice([1, 1, 0])))
+        p += [V.enc('RNG', fn=0, vd=6), V.enc('RNG', fn=0, vd=6), V.enc('RNG', fn=2, vd=7, va=1, vb=6)]
+    return p
+
+
 def main():
     base = sys.argv[1]
     seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
@@ -70,8 +190,10 @@ def main():
     mem = dict(mem0)
     scales = [0, 1, 2, 100, 120, 126, 127, 128, 133, 140, 200, 240, 250, 253, 254, 255]
     prog = [V.enc('SPLAT', vd=i, imm=rnd_word(r)) for i in range(V.NV)]
-    ops = (['LD'] * 6 + ['ST'] * 3 + ['ADD', 'SUB', 'MUL'] * 2 + ['MAX', 'SFU', 'SFU', 'SPLAT', 'RSUM', 'RMAX', 'NOP']
-           + ['TOPK'] * 2)
+    ops = (['LD'] * 6 + ['ST'] * 4 + ['ADD', 'SUB', 'MUL'] * 2 + ['MAX', 'SFU', 'SFU', 'SPLAT', 'RSUM', 'RMAX', 'NOP']
+           + ['TOPK'] * 2 + ['FMA'] * 2 + ['CMP'] * 3 + ['RNG'] * 2)
+    nxt = [0x300000]
+    stg_ok = False
     for _ in range(n):
         x = r.random()
         if x < 0.004:
@@ -81,25 +203,38 @@ def main():
             prog.append(V.ERRCLR)
             continue
         if x < 0.02:                                 # 非法編碼
-            k = r.randint(0, 4)
-            op, fn = [(r.randint(12, 15), r.getrandbits(3)), (1, 7), (2, r.randint(2, 7)), (7, r.randint(6, 7)),
-                      (11, r.randint(2, 7))][k]
+            k = r.randint(0, 7)
+            op, fn = [(15, r.getrandbits(3)), (1, 7), (2, r.randint(6, 7)), (7, r.randint(6, 7)),
+                      (11, r.randint(2, 7)), (12, r.randint(4, 7)), (13, 7), (14, r.randint(3, 7))][k]
             prog.append(V.enc(op, fn=fn, vd=r.getrandbits(3), va=r.getrandbits(3), vb=r.getrandbits(3),
                               part=r.getrandbits(3), imm=r.getrandbits(32), line=r.choice(lines)))
             continue
         if x < 0.03:                                 # TOPK 串流 (正常用法): v6 / v7 = 目前的前 16 值 / 索引
             prog += topk_stream(r, lines)
             continue
+        if x < 0.06:                                 # 訓練指令的導向序列
+            sq = train_seq(r, mem0, mem, nxt)
+            if any(V.dec(i)['op'] == 2 and V.dec(i)['fn'] >= 3 for i in sq):
+                stg_ok = True
+            prog += sq
+            continue
         op = r.choice(ops)
-        fn = {'LD': r.randint(0, 6), 'ST': r.randint(0, 1), 'SFU': r.randint(0, 5), 'TOPK': r.randint(0, 1)}.get(
-            op, r.getrandbits(3))
+        fn = {'LD': r.randint(0, 6), 'ST': r.randint(0, 5), 'SFU': r.randint(0, 5), 'TOPK': r.randint(0, 1),
+              'FMA': r.randint(0, 3), 'CMP': r.randint(0, 6), 'RNG': r.randint(0, 2)}.get(op, r.getrandbits(3))
         imm = rnd_word(r) if op == 'SPLAT' else (r.choice(scales) | (r.getrandbits(24) << 8) if r.random() < 0.8
                                                  else r.getrandbits(32))
         if op == 'TOPK' and r.random() < 0.5:        # 索引基底: 小值 / 接近 2^32 (回繞) / 任意
             imm = r.choice([r.randint(0, 4096) * 16, 0xFFFFFFF0 + r.randint(0, 15), r.getrandbits(32)])
         ln = r.choice(lines) if r.random() < 0.95 else r.getrandbits(26)
+        part = r.getrandbits(3)
+        if op == 'ST' and fn >= 3:                   # 半個 line: 暫存寫過之前先做 part[0] = 0
+            if not stg_ok:
+                part &= 6
+            stg_ok = True
+        if op == 'CMP' and fn == 6 and r.random() < 0.7:
+            imm = r.choice([8, 15, 0, 1, 254, 255]) | (r.getrandbits(24) << 8)
         prog.append(V.enc(op, fn=fn, vd=r.getrandbits(3), va=r.getrandbits(3), vb=r.getrandbits(3),
-                          part=r.getrandbits(3), imm=imm, line=ln))
+                          part=part, imm=imm, line=ln))
     if seed == 1:                                    # 窮舉: 所有 FP8 / FP4 碼 × 所有比例, 所有 16 bit 碼 (BF16 / FP16)
         ex = {}
         for k in range(4):                           # 4 line × 64 byte = 256 個 FP8 碼; FP4: 每 line 128 個 nibble

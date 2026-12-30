@@ -38,7 +38,8 @@ def main():
                 prog.append(V.enc('NOP'))
                 continue
             if r.random() < 0.03:
-                prog.append(V.enc(r.randint(12, 15), vd=r.getrandbits(3)))
+                op, fn = r.choice([(15, r.getrandbits(3)), (12, r.randint(4, 7)), (13, 7), (14, r.randint(3, 7))])
+                prog.append(V.enc(op, fn=fn, vd=r.getrandbits(3)))   # 非法 (引擎 TB 不用 RNG: TB 隨機 reset 會清除其狀態)
                 continue
             op = r.choice(ops)
             fn = {'LD': r.randint(0, 6), 'ST': r.randint(0, 1), 'SFU': r.randint(0, 5), 'TOPK': r.randint(0, 1)}.get(op, r.getrandbits(3))

@@ -9,6 +9,8 @@ rtl/fp/fp_narrow.sv
 rtl/fp/fp_widen.sv
 rtl/fp/sfu.sv
 rtl/fp/fp_max.sv
+rtl/fp/fp_fma.sv
+rtl/fp/fp_small_enc.sv
 rtl/fp/fp_small_dec.sv
 rtl/fp/fp_mx_scale.sv
 rtl/fp/fp_from_int.sv
