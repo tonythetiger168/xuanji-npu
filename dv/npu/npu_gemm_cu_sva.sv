@@ -112,6 +112,7 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   a_done_final:  assert property (wst == W_DONE |-> f_w);                   // 只有命令的最後一個 tile 回報完成
   a_spm_no_l2a:  assert property (a_spm |-> !a_req && !a_gnt);              // A 來自 scratchpad 時不讀 L2 的 A
   a_spm_used:    assert property (a_spm |-> u_spm);
+  a_spm_tile:    assert property (fst == F_NXT |=> a_spm == u_spm);       // 使用 scratchpad 的命令: tile 1 起 A 一定來自 scratchpad
   a_spm_rd:      assert property (s_rq |-> a_spm && run_a);                 // 只在 scratchpad tile 讀
   a_spm_wr:      assert property (s_we |-> a_gnt && u_spm && !a_spm);       // 只在 tile 0 的 A grant 拍寫
   a_spm_1st:     assert property (fst == F_IDLE && cmd_valid |=> !a_spm);              // 每個命令的第一個 tile 從 L2 讀 A

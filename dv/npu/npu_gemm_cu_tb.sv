@@ -396,7 +396,8 @@ module npu_gemm_cu_tb #(parameter int N = 8);
       // ---- 邊沿前取樣握手 (#2: 避開 negedge 的 grant 亂數) ----
       #2;
       if (wr_req && wr_gnt) begin
-        bit in_c = 0;
+        bit in_c;                                 // 宣告的初始值在 Verilator 中只設一次 (static), 每次另行清除
+        in_c = 0;
         if (q.size() != 0) for (int tt = 0; tt < q[0].nt; tt++)
           if (wr_line >= q[0].c + 26'(tt) * q[0].cts && wr_line < q[0].c + 26'(tt) * q[0].cts + 26'(CL)) in_c = 1;
         if (!in_c) begin $display("ERROR: write outside C region line=%h", wr_line); n_err++; end

@@ -61,7 +61,7 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
   //   與一般 GEMM 相同 (CU 的視窗路徑經過 npu_core 佇列); 其他命令的卷積欄位隨機 (經過佇列, 被忽略)
   // v6.3.18 多 tile: nt > 1 時 B tile 位移 = 0 (每個 tile 同一個 B, 結果相同)、不累加, C tile 間隔 cts; spm 隨機
   typedef struct { int k; bit sa, sb, acc, mx, fp, bf; int slot, ns; logic [25:0] a, b, c, s; logic [31:0] C [];
-                   int nt; logic [25:0] bts, cts; bit spm; bit cv; } rec_t;
+                   int nt; logic [25:0] bts, cts; bit spm; bit cv; int xo; } rec_t;   // xo: 卷積時 B 起點在 line 內的 byte 位移
   rec_t inflight [int];                 // id -> 記錄
   bit   pend_ids [int];                 // 已準備、尚未送出的 id
   bit   slot_busy [NSLOT];
@@ -140,12 +140,14 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
     r.ns = ns;
     r.nt = (!perf_mode && ur(0, 3) == 0 && 2 * al + 3 * (CL + 1) + 1 <= ns * SLOT) ? ur(2, 3) : 1;
     r.spm = 1'($urandom()); r.bts = (r.nt > 1) ? '0 : 26'($urandom()); r.cts = (r.nt > 1) ? 26'(CL + ur(0, 1)) : 26'($urandom());
-    r.cv = (r.nt == 1) && (ur(0, 4) == 0);
-    off = ur(0, ns * SLOT - 2 * al - (r.nt - 1) * int'(r.cts) - CL - 1);   // slot 內隨機起點: A / B / C / 比例 line 落在不同 bank
+    r.cv = !perf_mode && (r.nt == 1) && (ur(0, 4) == 0);   // 效能量測只用一般 GEMM (卷積的 B 與 A 共用讀埠, 另行量測)
+    // 卷積: B 從 line 內 byte 位移 xo (1..63) 開始 (B 多佔 1 個 line), 與一般 GEMM 讀到的資料不同
+    r.xo = r.cv ? ur(1, 63) : 0;
+    off = ur(0, ns * SLOT - 2 * al - int'(r.cv) - (r.nt - 1) * int'(r.cts) - CL - 1);   // slot 內隨機起點: A / B / C / 比例 line 落在不同 bank
     r.k = k; r.sa = 1'($urandom()); r.sb = 1'($urandom()); r.slot = s; r.acc = (r.nt == 1) && (ur(0, 2) == 0);   // 1/3 累加 (C += A × B)
     r.mx = (ur(0, 3) == 0); r.fp = (ur(0, 3) == 0); r.bf = 1'($urandom());   // bf 在整數命令也隨機 (應被忽略)
     // 低位: slot 內位置; 高位 (xbar 只解碼低 LB bit) 各自隨機 — 涵蓋 CU / xbar 位址的所有位元
-    r.a = 26'(s * SLOT + off); r.b = r.a + 26'(al); r.c = r.b + 26'(al);
+    r.a = 26'(s * SLOT + off); r.b = r.a + 26'(al); r.c = r.b + 26'(al + int'(r.cv));
     r.s = r.c + 26'((r.nt - 1) * int'(r.cts) + CL);
     r.a[25:LB] = (25 - LB + 1)'($urandom()); r.b[25:LB] = (25 - LB + 1)'($urandom()); r.c[25:LB] = (25 - LB + 1)'($urandom());
     r.s[25:LB] = (25 - LB + 1)'($urandom());
@@ -162,10 +164,19 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
       host_write(r.a + 26'(l), ln);
       if (l == 0 && ur(0, 3) == 0) repeat (ur(4, 40)) host_write(r.a, ln);   // bank hammer (寫): 重複寫同一 line
     end
-    for (int l = 0; l < al; l++) begin
+    if (!r.cv) for (int l = 0; l < al; l++) begin
       for (int t = 0; t < SPL; t++) for (int j = 0; j < N; j++)
         ln[(t * N + j) * 8 +: 8] = (l * SPL + t < k) ? B[l * SPL + t][j] : 8'($urandom());
       host_write(r.b + 26'(l), ln);
+    end else begin                                                    // 卷積 (1×1, 通道距 N): B[k][j] 在 byte xo + k·N + j
+      logic [7:0] bb [];
+      bb = new[(al + 1) * 64];
+      foreach (bb[i]) bb[i] = 8'($urandom());
+      for (int kk = 0; kk < k; kk++) for (int j = 0; j < N; j++) bb[r.xo + kk * N + j] = B[kk][j];
+      for (int l = 0; l <= al; l++) begin
+        for (int y = 0; y < 64; y++) ln[y * 8 +: 8] = bb[l * 64 + y];
+        host_write(r.b + 26'(l), ln);
+      end
     end
     r.C = new[N * N];
     if (r.mx) begin                                                  // 比例 line: byte i = sa[i], 32 + j = sb[j]
@@ -196,7 +207,7 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
     cmd_a_signed = r.sa; cmd_b_signed = r.sb; cmd_acc = r.acc; cmd_mx = r.mx; cmd_s_line = r.s; cmd_fp = r.fp; cmd_bf = r.bf;
     cmd_nt = (r.nt == 1) ? 16'($urandom_range(1, 0)) : 16'(r.nt); cmd_b_ts = r.bts; cmd_c_ts = r.cts; cmd_spm = r.spm;
     cmd_cv = r.cv; cmd_rp = 20'($urandom()); cmd_ntx = 16'($urandom());
-    if (r.cv) begin cmd_xb = {r.b, 6'b0}; cmd_cp = 24'(N); cmd_kh = 3'd1; cmd_kw = 3'd1; cmd_s2 = 1'b0; end
+    if (r.cv) begin cmd_xb = {r.b, 6'b0} + 32'(r.xo); cmd_cp = 24'(N); cmd_kh = 3'd1; cmd_kw = 3'd1; cmd_s2 = 1'b0; end
     else begin cmd_xb = $urandom(); cmd_cp = 24'($urandom()); cmd_kh = 3'(ur(1, 7)); cmd_kw = 3'(ur(1, 7)); cmd_s2 = 1'($urandom()); end
     begin
       int w = 0;
@@ -405,6 +416,13 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
   // SRAM light sleep 量測: 各 bank 睡眠 (含喚醒中) 的拍數總和 / (拍數 × NB)
   longint ls_cyc = 0, all_cyc = 0;
   always @(posedge clk) if (rst_n) begin ls_cyc += $countones(dut.l2_ls); all_cyc++; end
+  // 分派到 CU 0 的命令: scratchpad 旗標要傳到 CU (A 放得下時 u_spm = spm)。結果不受影響 (效能功能), 所以直接檢查
+  bit spm_chk = 0, spm_exp;
+  always @(posedge clk) if (rst_n) begin
+    if (spm_chk && dut.g_cu[0].u_cu.u_spm !== spm_exp) begin $display("ERROR: CU0 scratchpad flag %b != %b", dut.g_cu[0].u_cu.u_spm, spm_exp); n_err++; end
+    spm_chk <= dut.cu_v[0] && dut.cu_ready[0];
+    spm_exp <= dut.head.spm && ((32'(dut.head.k) + SPL - 1) / SPL <= 32 * N);
+  end else spm_chk <= 0;
   task automatic perf_run();
     rec_t r [$]; logic [7:0] ids [$];
     int rounds = 1;

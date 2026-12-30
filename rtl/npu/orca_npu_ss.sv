@@ -388,11 +388,11 @@ module orca_npu_ss
     // 分派
     assert ($onehot0({g_core, g_dma, g_vec, g_nop, g_llm}));
     if (g_vec) assert (head.k != '0);
-    if (x_rdy && !x_gemm && !x_dma) assert (h_nop);             // XCMD: 未知 xop / K = 0 / 卷積 / 不合法的 XDMA → NOP
+    if (x_rdy && !x_gemm && !x_dma) assert (h_nop);             // XCMD: 未知 xop / K = 0 / 不合法的卷積 / 不合法的 XDMA → NOP
     if (q_pop && h_x) assert (x_st == X_RDY);                   // XCMD 只在描述子讀到後分派
     if (g_llm) assert (!h_nop);
     if (q_pop && head.wt) assert (oc == '0);
-    if (g_core) assert (head.k != '0);
+    if (g_core) assert ((h_x ? x_k : head.k) != '0);             // XGEMM 的 K 在描述子
     if (q_hv && (!head.wt || oc == '0) &&
         ((head.op == NPU_OP_GEMM && !h_nop && c_cmd_ready) ||
          ((head.op == NPU_OP_DMA_LD || head.op == NPU_OP_DMA_ST) && d_cmd_ready) ||
