@@ -702,7 +702,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       d[96 +: 16] = (n0 == 1 && rnd(50)) ? 16'd0 : 16'(n0); d[112 +: 16] = (n1 == 1 && rnd(50)) ? 16'd0 : 16'(n1);
       d[160 +: 32] = {16'($urandom()), (n2 == 1 && rnd(50)) ? 16'd0 : 16'(n2)};
       if (rnd(4) || (x_dir > 0 && x_dir % 4 == 1)) begin d[96 +: 16] = 16'(ur(300, 2000)); d[112 +: 16] = 16'(ur(300, 2000)); end   // 總 line 數過大 → NOP
-      if (x_dir > 0 && tr) d[10:9] = 2'd0;
+      if (x_dir > 0 && tr) d[10:9] = 2'(x_dir % 3);          // 定向轉置: 元素 1 / 2 / 4 byte 都有
       if (x_dir > 0) x_dir--;
       case (ur(0, 4)) 0: d[128 +: 32] = 32'(n0); 1: d[128 +: 32] = 32'(ur(0, n0)); 2: d[128 +: 32] = 32'd0; default: d[128 +: 32] = 32'(n0 + ur(1, 8)); endcase
       d[192 +: 32] = rnd(20) ? 32'(ur(0, 3)) : 32'(n1) * d[128 +: 32] + 32'(ur(0, 9));
