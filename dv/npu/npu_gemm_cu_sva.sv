@@ -33,7 +33,7 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   input logic [2:0] cmd_kh, cmd_kw, kw_r, g_left,
   input logic [15:0] kf_left, kg_left,
   input logic [$clog2(64 / N)-1:0] bs,
-  input logic [1:0] rl, cv_nl,
+  input logic [((N == 32) ? 2 : 1)-1:0] rl, cv_nl,
   input logic [25:0] cv_ln,
   input logic mma_busy, mma_in_idle, mma_in_valid, mma_in_last, mma_in_ready, mma_out_valid, mma_out_ready
 );
@@ -131,13 +131,17 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   a_cv_glim:     assert property (g_left <= kw_r);
   a_cv_end:      assert property (feed_last && cv_r |-> kg_left == '0 && kf_left == '0 && !f_ok);
   a_cv_bs:       assert property (cv_r && fst == F_RUN && bs != '0 |-> kg_left != '0);   // 產生中的項必會補滿或結束
-  c_cv_nl1:      cover property (cv_mv && cv_nl == 2'd0);
-  c_cv_nl2:      cover property (cv_mv && cv_nl == 2'd1);
+  c_cv_nl1:      cover property (cv_mv && cv_nl == '0);
+  c_cv_nl2:      cover property (cv_mv && cv_nl == 1);
   if (N == 32) begin : g_cv3
-    c_cv_nl3:    cover property (cv_mv && cv_nl == 2'd2);                   // 視窗跨 3 個 line (只有 N = 32 的 W 夠寬)
+    c_cv_nl3:    cover property (cv_mv && cv_nl == 2);                   // 視窗跨 3 個 line (只有 N = 32 的 W 夠寬)
   end
   c_cv_b2b:      cover property (cv_mv && cv_gv);                           // 視窗之間不留空拍
-  c_cv_full:     cover property (cv_r && f_ok && g_left != '0 && b_cnt == (PW+1)'(PF));   // 緩衝滿, 讀齊的視窗等待
+  if (N >= 16) begin : g_cv_full
+    // 緩衝滿: 產生器等待。N <= 8 時 (單一讀取埠, 一項 >= 8 步) 視窗讀取與 A 輪流, B 永遠是慢的一方, 餵入器只在 tile 最後一步
+    // 等待 (那時 B 已全部產生), 緩衝不會滿 (CU TB 實測 N = 4 / 8 為 0 次)
+    c_cv_full:   cover property (cv_r && g_left != '0 && b_cnt == (PW+1)'(PF));
+  end
   c_cv_trunc:    cover property (cv_mv && kf_left < 16'(kw_r));             // K 不是 Kw 的倍數: 最後一個視窗只用前段
   c_cv_wrap:     cover property (fst == F_NXT && cv_r && cv_wrap);          // 換輸出列
   c_cv_nowrap:   cover property (fst == F_NXT && cv_r && !cv_wrap);

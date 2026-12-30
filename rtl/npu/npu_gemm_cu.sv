@@ -153,8 +153,10 @@ module npu_gemm_cu
   logic [15:0] ntx_r, tx;                    // 每列 tile 數 / 目前 tile 在列內的位置
   logic [31:0] rowb, tb, cb, xa;             // 目前輸出列 (ox0 = 0) / 目前 tile / 目前通道 / 目前視窗的起點 byte 位址
   logic [15:0] kf_left, kg_left;             // 尚未讀視窗涵蓋的 k 步數 / 尚未產生的 k 步數
-  logic [2:0][511:0] wl;                     // 視窗 line (wl[0] = 起點所在的 line)
-  logic [1:0]  rl;                           // 下一個要讀的視窗 line
+  localparam int NL  = (N == 32) ? 3 : 2;    // 視窗最多跨的 line 數 (W - 1 + 63 < 128 除非 N = 32)
+  localparam int NLW = (NL > 2) ? 2 : 1;
+  logic [NL-1:0][511:0] wl;                  // 視窗 line (wl[0] = 起點所在的 line)
+  logic [NLW-1:0] rl;                        // 下一個要讀的視窗 line
   logic        f_ok;                         // 視窗已讀齊, 等移入位移器
   logic [WB*8-1:0] wsh;                      // 位移器: byte 0 = 目前 kw 的 j = 0
   logic [2:0]  g_left;                       // 位移器還要產生的 k 步數
@@ -244,9 +246,10 @@ module npu_gemm_cu
       end
   end
   // ---------------- 卷積: 視窗讀取 + 位移器 ----------------
-  wire [7:0] cv_w   = (s2_r ? 8'(2 * (N - 1)) : 8'(N - 1)) + 8'(kw_r);      // 視窗寬 W (byte)
-  wire [7:0] cv_e   = 8'(xa[5:0]) + cv_w - 8'd1;                           // 視窗最後一個 byte 相對於 wl[0] 的位置
-  wire [1:0] cv_nl  = cv_e[7:6];                                           // 視窗 line 數 - 1
+  localparam int WW = $clog2(WB + 1), EW = $clog2(63 + WB);
+  wire [WW-1:0] cv_w = (s2_r ? WW'(2 * (N - 1)) : WW'(N - 1)) + WW'(kw_r);  // 視窗寬 W (byte)
+  wire [EW-1:0] cv_e = EW'(xa[5:0]) + EW'(cv_w) - EW'(1);                  // 視窗最後一個 byte 相對於 wl[0] 的位置
+  wire [NLW-1:0] cv_nl = cv_e[EW-1:6];                                     // 視窗 line 數 - 1
   assign cv_rq   = run && cv_r && (kf_left != '0) && !f_ok;
   assign cv_ln   = xa[31:6] + 26'(rl);
   assign b_ln    = cv_r ? cv_ln : b_ptr;
@@ -256,10 +259,10 @@ module npu_gemm_cu
   for (genvar j = 0; j < N; j++) begin : g_cvec
     assign cv_vec[j] = s2_r ? wsh[16 * j +: 8] : wsh[8 * j +: 8];
   end
-  wire [3*512-1:0] cv_sh = wl >> {xa[5:0], 3'b0};
-  wire [31:0] cv_rs = s2_r ? {11'd0, rp_r, 1'b0} : {12'd0, rp_r};          // 一個輸出列的輸入列距 (S·rp)
+  wire [NL*512-1:0] cv_sh = wl >> {xa[5:0], 3'b0};
+  wire [20:0] cv_rs = s2_r ? {rp_r, 1'b0} : {1'b0, rp_r};                  // 一個輸出列的輸入列距 (S·rp)
   wire        cv_wrap = (17'(tx) + 17'd1 >= 17'(ntx_r));                  // 目前 tile 是輸出列的最後一個
-  wire [31:0] cv_tb = cv_wrap ? rowb + cv_rs : tb + (s2_r ? 32'(2 * N) : 32'(N));   // 下一個 tile 的起點
+  wire [31:0] cv_tb = cv_wrap ? rowb + 32'(cv_rs) : tb + (s2_r ? 32'(2 * N) : 32'(N));   // 下一個 tile 的起點
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       cv_r <= 1'b0; s2_r <= 1'b0; kh_r <= '0; kw_r <= '0; khc <= '0; rp_r <= '0; cp_r <= '0; ntx_r <= '0; tx <= '0;
@@ -271,7 +274,7 @@ module npu_gemm_cu
       kf_left <= cmd_k; kg_left <= cmd_k; rl <= '0; f_ok <= 1'b0; g_left <= '0; bs <= '0;
     end else if (fst == F_NXT) begin
       tx <= cv_wrap ? '0 : tx + 1'b1;
-      if (cv_wrap) rowb <= rowb + cv_rs;
+      if (cv_wrap) rowb <= rowb + 32'(cv_rs);
       tb <= cv_tb; cb <= cv_tb; xa <= cv_tb; khc <= '0;
       kf_left <= k_cmd; kg_left <= k_cmd; rl <= '0; f_ok <= 1'b0; g_left <= '0; bs <= '0;
     end else begin

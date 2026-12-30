@@ -209,7 +209,7 @@ module npu_ss_sva #(parameter int QD = 8, parameter int NCU = 4, parameter int N
   a_dma_quiet:  assert property (!d_busy |-> !d_rd_req && !d_wr_req && !m_rd_req && !m_wr_req);
   a_vec_quiet:  assert property (!v_busy |-> !v_rd_req && !v_wr_req);
   a_llm_quiet:  assert property (!l_busy |-> !l_rd_req && !l_wr_req);
-  a_host:       assert property ((h_rd_req == (d_rd_req || v_rd_req || l_rd_req)) && (h_wr_req == (d_wr_req || v_wr_req || l_wr_req)));
+  a_host:       assert property ((h_rd_req == (d_rd_req || v_rd_req || l_rd_req || x_st == 2'd1)) && (h_wr_req == (d_wr_req || v_wr_req || l_wr_req)));
 
   c_q_full:     cover property (cmd_valid && !cmd_ready);
   c_cpl_bp:     cover property (cpl_valid && !cpl_ready);
