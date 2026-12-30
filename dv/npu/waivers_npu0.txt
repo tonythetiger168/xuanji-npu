@@ -16,3 +16,6 @@ expr npu_gemm_cu\.sv:\d+\s+\(f_w==0 && \(wst == W_OB\)==1 && wr_gnt==1 && o_last
 expr npu_gemm_cu\.sv:\d+\s+\(\(\(cmd_of & OFM\) == 2'h0\)==0\) => 0$ # [U] N=4: OFM = 0, (cmd_of & OFM) 恆 0
 branch npu_gemm_cu\.sv:(414|520|522|534|536|537|538|539)\s.* # [U] N=4: o8_pend / o8_w / o_w 恆 0 的分支, W_SO / W_OB 的 case 項 (行號: w_st0、W_SC→W_SO、W_SO、W_WR→W_OB、W_OB; RTL 改動時須更新)
 line npu_gemm_cu\.sv:(522|523|536)\s.* # [U] N=4: W_SO / W_OB 的 case 項 (行號同上)
+toggle npu_gemm_cu\.sv:\d+\s+(of_w|o_ln|o8_w|o_last)\[?[\d\]\[]*:[01]->[01]$ # [U] N=4: of_w 恆 0 (a_of_n4), o_ln 只在 W_OB 變動; (SV 測試平台的隨機上電狀態偶爾會翻到, pyuvm 環境則不會)
+expr npu_gemm_cu\.sv:\d+\s+\(\(wst == W_(SO|OB)\)==1\) => 1$ # [U] N=4: W_SO / W_OB 不可達
+branch npu_gemm_cu\.sv:(192|236|368)\s.* # [U] N=4: o_last 的 o8_w 選擇、W_SO 的讀取 line、W_OB 的寫出資料 (行號; RTL 改動時須更新)

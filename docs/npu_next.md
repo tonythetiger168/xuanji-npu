@@ -229,6 +229,17 @@ subsystem CRV: 隨機 N 的倍數列數、n0、es1、LD 後以一般 GEMM 驗證
 | cover / covergroup | MX 比例後接輸出比例、W_SO 等 grant / 與取線重疊、W_OB 等 grant / 同拍接下一個 tile / 與餵入重疊; of × 版面、of × 來源 (INT32 / FP / MX / MXFP) |
 | mutant | 版面不轉置、BF16 高 / 低位元組對調、FP8 比例用錯 (列 / 欄)、E4M3 / E5M2 選錯、W_OB line 數差一、FP8 不讀比例、of ≠ 0 仍累加、W_WR 仍寫 L2 |
 
+### 6.1c pyuvm (UVM) 環境: GEMM CU
+
+除了 SV 測試平台, `npu_gemm_cu` 另有一套 pyuvm 環境 (cocotb 2.1 + pyuvm 5.0 + Verilator, `dv/uvm/gemm_cu/`), 以獨立撰寫的 Python 參考模型 (`gemm_ref.py`, 有理數精確運算) 比對; 結構 / SVA / 功能 coverage 只靠這套環境就要求 100% (`dv/scripts/run_uvm_gemm_cu.sh <nano|x1|pro>`)。
+
+| 項目 | 內容 |
+|---|---|
+| 元件 | L2Agent (隨機 grant, 回壓階段輪替 100 / 80 / 50 / 25 / 10%)、CmdDriver + sequencer、DoneAgent (done_ready 回壓)、ResetCtl (執行中 reset)、Scoreboard (依受理順序: tag、各 tile 輸出區內容、寫入只能落在最舊命令的輸出區) |
+| 刺激 | 與 SV 測試平台同類: INT8 / FP8 / BF16 / MX / 累加 / 多 tile (bts 0 / 重疊 / 分開, spm) / 卷積 / 輸出格式 / 長命令 (K >= 32768); seed 1 另有 ntx > 2^14 的卷積 (約 1.6 萬個 tile, t_left / tx 高位元) |
+| 共用 | SVA / covergroup: `dv/npu/npu_gemm_cu_sva.sv` (bind); FSM cover: `gen_fsm_cov.py`; waiver: `dv/npu/waivers*.txt` |
+| 注意 | 頂層 `gemm_cu_top.sv` 在 SV 內產生時脈, 並以 `.vlt` 只公開頂層 (cocotb 預設的 `--public-flat-rw` 會讓 npu_mma 列級 ICG 的衍生時脈與 clk 上的正反器競爭) |
+
 ### 6.2 卷積 (隱式 im2col)
 
 | 項目 | 內容 |
