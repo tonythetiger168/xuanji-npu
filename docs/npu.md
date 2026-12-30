@@ -64,8 +64,10 @@ core TB 每個 seed (200 命令) 約 2 小時 20 分、約 3.9 GB 記憶體 (4 �
 Max 的建置 + smoke (`npu-max-smoke`), 收斂在本機分段執行。效能: K=958 單一波次 81.0% (門檻 78%)、K=64 22.1%、K=256 53.8%
 (K=1024 受 slot 上限 958 限制, 與 K=958 相同)。Max 的 mutation 尚未執行 (每個 mutant 重建約 20 分鐘)。
 
-**尚未具備** (列為下一步, 不對外宣稱): BF16 / FP8、稀疏、卷積 / attention 專用資料流、SoC 的 APB 互連與 NoC / DRAM 連接
-(NPU Subsystem 在 SoC 頂層的命令與外部記憶體埠目前接死)、編譯器 / runtime。
+**尚未具備** (列為下一步, 不對外宣稱): 稀疏、卷積 / attention 專用資料流 (卷積、CU scratchpad、3D / 轉置 DMA 的規格見
+`docs/npu_next.md`)、編譯器 / runtime。已具備 (之前列在此處): GEMM 的 FP8 (E4M3 / E5M2) 與 BF16 (v6.3.16, 見「GEMM 浮點格式」)、
+MX 區塊比例 (v6.3.15)、載入時 INT4 / MXFP4 解碼 (v6.3.13); SoC 中 NPU Subsystem 經 APB 視窗下命令 (`orca_npu_ss_apb`),
+外部記憶體埠接到 memory fabric (xuanji-core `rtl/soc/orca_v63_soc.sv`)。
 CPU 的設定 / 命令介面已有: APB4 暫存器 `npu_ss_regs` + 包裝 `orca_npu_ss_apb` (暫存器表與驗證見 `docs/apb.md`)。
 
 ## NPU Subsystem (`orca_npu_ss`)

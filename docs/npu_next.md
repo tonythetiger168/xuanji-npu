@@ -1,0 +1,173 @@
+# 下一版 NPU: scratchpad、卷積、3D / 轉置 DMA 規格 (v6.4 草案)
+
+狀態: 規格草案 + RTL 進行中 (2026-12-30)。來源: minisim 專案對照 Arm Ethos-U85、Gemmini、Hailo 的需求清單第 1–3 項。
+本版只做三項; 2:4 稀疏、權重 / 特徵圖壓縮、INT16 啟動值、argmax / resize / gather 擴充、訓練 (N1–N7) 與編譯器另案。
+
+三項共用同一組介面, 先定介面再定各項:
+
+| 介面 | 決定 |
+|---|---|
+| 命令 | `npu_tile_cmd_t` 凍結 (既有決定)。新功能一律經 **op 7 = XCMD 描述子命令**: 命令的 `a` = 描述子所在的 L2 line, 描述子 64 B (一個 line) |
+| L2 埠 | 不變: 64 B line、請求保持到 grant、讀取組合式。新功能不增加 xbar 主端; CU 的 scratchpad 是 CU 私有, 不經 xbar |
+| DMA | 2D (cols + 列距) 推廣成 3D, 外部端與 L2 端各自有列距 / 面距; 轉置是 DMA 的一種 L2 端資料排列 |
+| GEMM | 多 tile 命令 (XGEMM): 一個命令算 `nt` 個輸出 tile, A 留在 CU scratchpad 重用; 卷積是 XGEMM 的 B 來源模式 |
+
+## 1. XCMD 描述子 (op 7)
+
+命令欄位: `op = 7`, `wt`、`id` 照舊, `a` = 描述子 line。其他欄位忽略。原本 op 7 當 NOP, 舊軟體不會送 op 7。
+
+前端 (`orca_npu_ss`) 分派 XCMD 時經 host L2 埠 (與 VEC / DMA / LLM 引擎同一個仲裁) 讀一個 line, 依 `xop` 轉成內部命令送到
+npu_core (XGEMM) 或 DMA (XDMA)。完成照舊回報命令的 `id`。描述子讀取約 1 次 L2 讀取延遲; 長命令 (多 tile、3D) 可攤平。
+`wt` 規則不變: 描述子本身與命令的 A / B / C / DMA 區域同樣要與在途命令不重疊。
+
+描述子以 32 bit word w0..w15 表示 (小端, w0 = byte 0..3)。未列出的位元與 word 須為 0 (保留)。未知 `xop` → 當 NOP 完成。
+
+### 1.1 XGEMM (`xop = 0`)
+
+| word | 位元 | 欄位 |
+|---|---|---|
+| w0 | [7:0] | xop = 0 |
+| | [8] / [9] | sa / sb (同 GEMM; 浮點時選 E5M2) |
+| | [10] | acc: C += A × B |
+| | [11] | mx: MX 區塊比例 (比例 line = w4) |
+| | [12] / [13] | fp / bf (FP8 / BF16) |
+| | [14] | spm: A 放進 CU scratchpad, 第 2 個 tile 起不再從 L2 讀 A |
+| | [15] | cv: B 來源 = 卷積視窗 (見 §3); 0 = 一般 B line |
+| | [31:16] | K (1..65535; 0 → 只回報完成) |
+| w1 / w2 / w3 / w4 | [25:0] | A / B / C / 比例 line |
+| w5 | [15:0] | nt: tile 數 (0 視為 1) |
+| w6 | [25:0] | bts: 第 t 個 tile 的 B = w2 + t × bts (cv = 0 時) |
+| w7 | [25:0] | cts: 第 t 個 tile 的 C = w3 + t × cts |
+| w8..w11 | | 卷積參數 (§3), cv = 0 時忽略 |
+
+語意: 對 t = 0..nt−1, C_t (op)= A × B_t。A 對所有 tile 相同。MX 比例 line 對所有 tile 相同 (sb 因 tile 而異的情況須拆命令)。
+完成在最後一個 tile 的 C 全部寫回後回報一次。
+
+### 1.2 XDMA (`xop = 1`)
+
+| word | 位元 | 欄位 |
+|---|---|---|
+| w0 | [7:0] | xop = 1 |
+| | [8] | st: 0 = LD (外部 → L2), 1 = ST (L2 → 外部) |
+| | [10:9] | fmt: 載入時解碼 (同 DMA_LD b[17:16]; ST 忽略) |
+| | [11] | tr: 轉置 (§4) |
+| w1 | [25:0] | L2 起點 line |
+| w2 | [31:0] | 外部起點 line |
+| w3 | [15:0] / [31:16] | n0: 每列 line 數 (0 → 1) / n1: 列數 (0 → 1) |
+| w4 | [31:0] | es1: 外部列距 (line) |
+| w5 | [15:0] | n2: 面數 (0 → 1) |
+| w6 | [31:0] | es2: 外部面距 (line) |
+| w7 | [25:0] | ls1: L2 列距 (line; 0 → n0, 即連續) |
+| w8 | [25:0] | ls2: L2 面距 (line; 0 → n1 × ls1) |
+
+第 (i2, i1, i0) 個 line: 外部 = ext + i2·es2 + i1·es1 + i0, L2 = l2 + i2·ls2 + i1·ls1 + i0 (解碼時 L2 端每個外部 line 佔 2 個 line,
+L2 的 i0 項 × 2)。總 line 數 n0·n1·n2 ≤ 2^32 − 1 (計數器 32 bit)。
+L2 端有列距是為了**卷積的補零**: 把特徵圖載入已清零的較大緩衝區內部 (邊框 = padding), 不必在外部記憶體先補零。
+
+既有的 DMA_LD / DMA_ST (op 1 / 2, 含 2D、間接) 行為不變。
+
+## 2. CU scratchpad 與多 tile GEMM
+
+**問題**: 一個 M × K × Nc 的矩陣乘法切成 N × N 輸出 tile, 每個 GEMM 命令都重讀 A (N × K) 與 B (K × N)。同一列 tile 的 A 被讀
+Nc / N 次。L2 讀取頻寬是 X1-Max (N = 32, 24 CU, 32 bank) 的瓶頸, 也是 L2 功耗大宗。
+
+**設計**: 每個 CU 一塊私有 scratchpad (SPM), `SPM_L` 個 64 B line, 單埠 (每拍一讀或一寫)。XGEMM 設 spm = 1 時:
+
+- tile 0: A 照常從 L2 讀, 每個 A line 同時寫進 SPM 的第 l 個位置 (l = line 在 A 內的序號)。
+- tile 1..nt−1: A 改從 SPM 讀 (不需 grant, 每拍一個 line), L2 只讀 B。
+- A 佔 al = ceil(K / SPL) 個 line; al > SPM_L 時自動退回每個 tile 都從 L2 讀 A (結果相同, 只是沒有省頻寬)。
+- SPM 內容只在一個命令內有效 (不跨命令), 所以沒有一致性問題: 軟體改寫 L2 的 A 之後下一個命令自然重讀。
+
+多 tile 在 CU 內是連續的 tile 管線: 輸入端在 tile 的最後一個 k 步餵入後立刻開始下一個 tile (同 v6.3.12 的命令重疊),
+寫回器依序寫各 tile 的 C, 只有最後一個 tile 寫完才 `done`。CU 仍最多持有 3 個「tile」 (輸入 / 等待輸出 / 寫回)。
+
+| 組態 | SPL | SPM_L (預設) | SPM 容量 / CU | SPM 可放的 K 上限 |
+|---|---|---|---|---|
+| X1-Nano (N=4) | 16 | 64 | 4 KiB | 1024 |
+| X1 (N=8) | 8 | 256 | 16 KiB | 2048 |
+| X1-Pro (N=16) | 4 | 512 | 32 KiB | 2048 |
+| X1-Max (N=32) | 2 | 1024 | 64 KiB | 2048 |
+
+K 上限取 2048: transformer 的 hidden size (0.5B–3B 模型 896–2048) 與 CNN 的 Cin·Kh·Kw (3×3×256 = 2304 接近) 多數一次放得下;
+更長的 K 由軟體以 acc 切塊。
+
+**效益** (預估, RTL 量測待補): spm 時每個 tile 的 L2 讀取從 2·al 降為 al (+ C 讀取, 若 acc / mx), 省約一半。
+N ≤ 16 (單一讀取埠, A / B 輪流) 時一般命令每 SPL 步需 2 次 grant, 用 SPM 後 1 次; N = 32 的 A 埠在 tile 1 起閒置,
+讓給寫回器的累加讀取。另外一個命令算 nt 個 tile, 命令 / 完成的數量降為 1 / nt。
+
+**為什麼重用 A 而不是 B**: A 是 N 列 × K (權重 / 卷積核或 token), 沿輸出的欄方向走 tile 時 A 固定; 卷積 (§3) 的權重正好是 A。
+B 重用 (A 沿列方向走) 保留 w0 位元以後擴充, 本版不做。
+
+**驗證**: npu_gemm_cu_tb 隨機 nt (1..6) / bts / cts / spm (含 al > SPM_L 的退回); 參考模型逐 tile 計算; SVA: spm tile 1 起
+CU 讀取埠不出現 A line 位址、SPM 寫入只在 tile 0 的 A grant 拍、done 每個命令恰一次; mutation: SPM 位址差一、tile 0 不寫
+SPM、tile 1 起仍讀 L2 (效能 mutant, 以 SVA 抓)、bts / cts 不累加、最後 tile 前就 done。
+
+## 3. 卷積 (隱式 im2col, XGEMM cv = 1)
+
+**問題**: 目前卷積要在外部展開成 im2col (資料量 × Kh·Kw), 或由軟體逐列拆成多個 GEMM。
+
+**資料對應**: 輸出 tile = N 個輸出通道 (列 i) × N 個同一列上連續的輸出像素 (欄 j)。
+
+- A = 權重 [Cout][Cin·Kh·Kw], 一般 A 版面, k = (c·Kh + kh)·Kw + kw。搭配 spm = 1, 權重在一層的所有像素 tile 間重用。
+- B 不從 L2 讀 B line, 而由 CU 從輸入特徵圖的**列視窗**產生: B[k][j] = X[c][oy·S + kh][(ox0 + j)·S + kw]。
+- 輸入特徵圖在 L2 以 CHW 存放 (列內連續), 已補零 (以 XDMA 的 L2 列距載入清零緩衝區內部)。byte 位址
+  X[c][y][x] = xb + c·cp + y·rp + x。
+
+| word | 欄位 |
+|---|---|
+| w8 | xb: 特徵圖起點的 L2 byte 位址 (32 bit = line × 64 + byte) |
+| w9 | [19:0] rp: 列距 (byte); [31:20] 保留 |
+| w10 | [23:0] cp: 通道距 (byte) |
+| w11 | [3:0] Kh、[7:4] Kw (1..7)、[9:8] S (1 或 2)、[25:10] ntx: 每列輸出的 tile 數、[31:26] 保留 |
+
+第 t 個 tile: oy = t / ntx, ox0 = (t % ntx) · N; C_t = w3 + t · cts。K 須等於 Cin·Kh·Kw (Cin = K / (Kh·Kw))。
+
+**CU 內的實作**: 每個 (c, kh) 取一次視窗: 從 byte 位址 xb + c·cp + (oy·S + kh)·rp + ox0·S 起 W = (N − 1)·S + Kw byte,
+最多跨 3 個 line (先讀進 3 line 的視窗暫存器); 之後 Kw 個 k 步的 B 向量都由視窗以位移產生 (byte j = 視窗[kw + j·S])。
+位移器: N 個輸出 byte 各從視窗的 ≤ 2N + 6 個位置選一。
+
+**L2 頻寬**: 每 Kw 步讀 1–3 個 line。例 N = 8、S = 1、Kw = 3: W = 10 byte, 約 86% 的視窗只跨 1 個 line, 平均約 0.38 line / 步;
+一般 B (im2col 已展開) 是 1 / SPL = 0.125 line / 步。隱式 im2col 用較多 L2 讀取換掉 Kh·Kw 倍的 L2 容量與展開的搬移;
+A 來自 SPM, 所以單一讀取埠的總量仍 < 1 line / 拍。
+
+**限制 (v1)**: S ∈ {1, 2}; Kh、Kw ≤ 7; 補零由軟體 (XDMA L2 列距 + 清零); depthwise 卷積不在此路徑 (每通道只有 1 個輸入通道,
+陣列利用率 1 / N; 交給向量核或日後的專用引擎); 輸出寬度不是 N 的倍數時最後一個 tile 多算的欄寫進 C 但軟體忽略。
+
+**驗證**: 參考模型為直接卷積 (numpy 式迴圈); 隨機 Cin、Kh、Kw、S、位址對齊 (視窗跨 1 / 2 / 3 個 line 的情況都要涵蓋)、
+與 spm / acc / fp 並用; covergroup: 視窗跨 line 數 × S × Kw。
+
+## 4. 轉置 DMA (XDMA tr = 1)
+
+**用途**: (1) MoE gather 的結果與一般 token 都是列優先 (每個 token 的 K 個元素連續), GEMM 的 A / B 版面是 k 優先
+(每個 k 的 N 個元素連續), 目前要在 numpy 端轉; (2) 訓練 (N1) 的反向傳播要 W^T、X^T: dX = dY · W^T、dW = X^T · dY。
+所以轉置做在 DMA 搬移路徑上, 與訓練的 N1 共用同一個機制。
+
+**定義** (元素 1 byte: INT8 / FP8): 來源是 N 列、每列 n0 個 line 的列優先區塊 (列 r 的第 c 個元素 = 外部 line
+ext + r·es1 + c / 64 的第 c % 64 byte)。LD 轉置後寫成 GEMM 的 k 優先版面: 元素 (r, c) → L2 byte (c·N + r), 即一個 K = 64·n0 的
+A (或 B) 運算元。實作上以 N × 64 B 的區塊為單位: 讀列 0..N−1 的第 j 個 line → 轉置 → 寫 L2 line l2 + j·N .. l2 + j·N + N − 1。
+n1 須為 N 的倍數, 每 N 列一組, 組 g 的 L2 起點 = l2 + g·ls2' (ls2' = n0·N, 或以 ls1 指定)。
+ST 轉置是反方向 (k 優先的 L2 → 列優先的外部)。
+
+- 緩衝: 兩個 N × 64 B 區塊 (乒乓), 一個收外部的 N 個 line, 另一個送出轉置後的 N 個 line; 讓 LD 維持每拍 1 line。
+  X1 (N = 8) 每通道 1 KiB, X1-Max (N = 32) 每通道 4 KiB。
+- 讀取順序: 一組內 j 在外、列 r 在內 (外部位址 ext + r·es1 + j), 外部讀回應依序, 所以不需要重排緩衝。
+- 解碼 (fmt) 與轉置不同時使用 (v1); 間接 (gather) 與轉置不同時使用: gather 先到 L2, 再用 L2 → 外部 → L2 的轉置, 或日後加
+  L2 → L2 轉置。
+- 元素 2 byte (BF16, GEMM 為 byte-planar)、4 byte (FP32 / INT32 的 C) 的轉置保留 w0 位元, 本版不做。
+
+**驗證**: 形式: 任選一個 (組, j, r, byte) 追蹤其從外部讀回到 L2 寫入的位置與值 (同既有 DMA 的 anyconst 資料完整性);
+subsystem CRV: 隨機 N 的倍數列數、n0、es1、LD 後以一般 GEMM 驗證運算結果 (轉置後的 A × B 與 numpy 一致)。
+
+## 5. RTL 順序
+
+| 步驟 | 內容 | 模組 |
+|---|---|---|
+| 1 | CU 多 tile + SPM (A 重用) | `npu_gemm_cu` (+ TB / SVA / mutation) |
+| 2 | npu_core 命令擴充 (nt / bts / cts / spm) | `npu_core` (+ formal 替身契約) |
+| 3 | XCMD 描述子前端 + XGEMM | `orca_npu_ss` |
+| 4 | 3D DMA (外部 / L2 列距、面距) | `npu_dma`, XDMA |
+| 5 | 轉置 DMA | `npu_dma` |
+| 6 | 卷積視窗 B 來源 | `npu_gemm_cu` |
+| 7 | 效能量測: spm 前後 L2 讀取次數、X1-Max 小 K 利用率; 卷積 3×3 的利用率 | TB +perf |
+
+每一步走既有的驗證標準 (參考模型 + CRV + SVA + coverage 100% + mutation 全殺 + 形式), 各自一個 PR。
