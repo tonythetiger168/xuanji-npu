@@ -1,11 +1,11 @@
 #!/bin/bash
 # NPU Subsystem 端到端 (paged attention 的 KV cache、MoE 層; 期望值由 numpy 計算): dv/npu_llm/llm_e2e.py
 # 需求: Verilator >= 5.052, python3 + numpy
-# 用法: dv/scripts/run_npu_llm_e2e.sh [nano|x1|pro] [seeds=3]
+# 用法: dv/scripts/run_npu_llm_e2e.sh [npu0|npu1|npu4] [seeds=3]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 . dv/scripts/npu_cfg.sh
-CFG=${1:-x1}; NS=${2:-3}
+CFG=${1:-npu1}; NS=${2:-3}
 npu_cfg "$CFG"
 B=build/npu_llm_e2e_$CFG; rm -rf "$B"; mkdir -p "$B"
 SRC="-Irtl/common -Irtl/fp rtl/common/npu_pkg.sv rtl/common/clock_gate.sv rtl/npu/npu_pe_mac.sv rtl/npu/npu_mma.sv
