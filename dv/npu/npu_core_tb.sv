@@ -32,6 +32,9 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
   logic clk = 1'b0, rst_n = 1'b0, test_en = 1'b0;
   logic cmd_valid = 1'b0, cmd_ready, cmd_a_signed = 1'b0, cmd_b_signed = 1'b0, cmd_acc = 1'b0, cmd_mx = 1'b0, cmd_fp = 1'b0, cmd_bf = 1'b0;
   logic [25:0] cmd_s_line = '0;
+  logic [15:0] cmd_nt = '0;                    // v6.4 多 tile (隨機化在 npu_gemm_cu_tb; 此處一般命令)
+  logic [25:0] cmd_b_ts = '0, cmd_c_ts = '0;
+  logic        cmd_spm = 1'b0;
   logic [7:0] cmd_id = '0;
   logic [25:0] cmd_a_line = '0, cmd_b_line = '0, cmd_c_line = '0;
   logic [15:0] cmd_k = 16'd1;

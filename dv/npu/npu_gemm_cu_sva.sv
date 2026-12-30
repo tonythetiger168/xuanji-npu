@@ -13,22 +13,25 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   input logic [RP-1:0][25:0] rd_line,
   input logic [25:0] wr_line,
   input logic [511:0] wr_data,
-  input logic fst,
+  input logic [1:0] fst,
+  input logic f_w, f_pend, u_spm, a_spm, s_rq, s_inf, s_we, cmd_spm,
+  input logic [15:0] t_left, cmd_nt,
   input logic [2:0] wst,
   input logic pend, lr, take, feed_last,
   input logic cmd_acc, x_w, w_rq, w_sel, w_gnt, lk_f, f_rq0,
   input logic cmd_mx, m_w, m_pend, p_w,
-  input logic [25:0] c_ptr, s_w,
+  input logic [25:0] c_ptr, s_w, a_ptr, b_ptr,
   input logic [15:0] k_left,
   input logic [$clog2((65535 + 64 / N - 1) / (64 / N) + 1)-1:0] fa, fb,
   input logic [$clog2(64 / N)-1:0] step,
   input logic [PW:0] a_cnt, b_cnt,
   input logic have, a_req, b_req, a_gnt, b_gnt,
   input logic feed, pop, push,
+  input logic run_a, t_end, w_fin,
   input logic mma_busy, mma_in_idle, mma_in_valid, mma_in_last, mma_in_ready, mma_out_valid, mma_out_ready
 );
   localparam int SPL = 64 / N;
-  localparam logic F_IDLE = 1'b0, F_RUN = 1'b1;
+  localparam logic [1:0] F_IDLE = 2'd0, F_RUN = 2'd1, F_NXT = 2'd2;
   localparam logic [2:0] W_IDLE = 3'd0, W_OUT = 3'd1, W_WR = 3'd2, W_DONE = 3'd3, W_RD = 3'd4, W_SC = 3'd5;
   default clocking cb @(posedge clk); endclocking
   // clk 可能是閘控時脈: 非同步 reset 若落在兩個取樣沿之間, 取樣時 rst_n 已回到 1, 但 $past 跨過了 reset。
@@ -44,7 +47,8 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   a_mma_idle:    assert property (fst == F_IDLE |-> mma_in_idle);        // 新命令開始時 npu_mma 輸入端必在 idle
   // 等待輸出的 tile 只在寫回器可取時移出; 最後一步餵入時等待槽必空 (npu_mma 輸出端閒置 → 已被取走)
   a_pend_free:   assert property (feed_last |-> !pend);
-  a_take:        assert property (take == (pend && (wst == W_IDLE || (wst == W_DONE && done_ready))));
+  a_take:        assert property (take == (pend && (wst == W_IDLE || (wst == W_DONE && done_ready) || t_end)));
+  a_t_end:       assert property (t_end == (wst == W_WR && wr_gnt && w_fin && !f_w));
   a_out_ready:   assert property (mma_out_ready == (wst == W_OUT));
   // 寫回器閒置時 npu_mma 不輸出 (輸出的 tile 必已被寫回器取走)
   a_out_owned:   assert property (mma_out_valid |-> wst != W_IDLE);
@@ -85,13 +89,40 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   a_pop_nonempty: assert property (pop |-> have);
   a_have:        assert property (have == (a_cnt != 0 && b_cnt != 0));
   // line 帳: 剩餘 k 步 (從緩衝頭的 step 起) 所需的 line 數 = 該軌未讀 line 數 + 該軌緩衝內項數 (A / B 各自成立)
-  a_line_acct:   assert property (fst == F_RUN |-> (32'(k_left) + 32'(step) + SPL - 1) / SPL == 32'(fa) + 32'(a_cnt)
+  a_line_acct:   assert property (fst == F_RUN |-> (32'(k_left) + 32'(step) + SPL - 1) / SPL == 32'(fa) + 32'(a_cnt) + 32'(s_inf)
                                                 && (32'(k_left) + 32'(step) + SPL - 1) / SPL == 32'(fb) + 32'(b_cnt));
   if (RP == 1) begin : g_share
     // 共用埠: A、B 交替, A 最多領先 B 一項
-    a_alt:       assert property (a_cnt == b_cnt || a_cnt == b_cnt + 1'b1);
+    a_alt:       assert property (!a_spm |-> a_cnt == b_cnt || a_cnt == b_cnt + 1'b1);
   end
   a_k_left:      assert property (fst == F_RUN |-> k_left != 0);
+  // ---- 多 tile + scratchpad (v6.4) ----
+  a_nxt_once:    assert property (fst == F_NXT |=> fst == F_RUN);           // F_NXT 恰一拍
+  a_nxt_from:    assert property (fst == F_NXT |-> $past(feed_last) && $past(t_left) != 0);
+  a_last_tile:   assert property (feed_last && t_left == 0 |=> fst == F_IDLE);
+  a_more_tile:   assert property (feed_last && t_left != 0 |=> fst == F_NXT);
+  a_done_final:  assert property (wst == W_DONE |-> f_w);                   // 只有命令的最後一個 tile 回報完成
+  a_spm_no_l2a:  assert property (a_spm |-> !a_req && !a_gnt);              // A 來自 scratchpad 時不讀 L2 的 A
+  a_spm_used:    assert property (a_spm |-> u_spm);
+  a_spm_rd:      assert property (s_rq |-> a_spm && run_a);                 // 只在 scratchpad tile 讀
+  a_spm_wr:      assert property (s_we |-> a_gnt && u_spm && !a_spm);       // 只在 tile 0 的 A grant 拍寫
+  a_spm_1st:     assert property (fst == F_IDLE && cmd_valid |=> !a_spm);              // 每個命令的第一個 tile 從 L2 讀 A
+  a_spm_cnt:     assert property (32'(a_cnt) + 32'(s_inf) <= PF);
+  // 取線器讀的 line = 該軌的指標 (A 來自 scratchpad 時埠上的取線請求必是 B)
+  a_a_line:      assert property (a_gnt |-> rd_line[0] == a_ptr);
+  a_b_line:      assert property (b_gnt |-> rd_line[RP-1] == b_ptr);
+  c_nxt:         cover property (fst == F_NXT);
+  c_nxt_spm:     cover property (fst == F_NXT && u_spm);
+  logic f_rq_spm;                                                           // 目前輸入端的命令要求 scratchpad
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) f_rq_spm <= 1'b0; else if (cmd_valid && cmd_ready) f_rq_spm <= cmd_spm;
+  c_spm_fb:      cover property (fst == F_NXT && f_rq_spm && !u_spm);       // A 超過 scratchpad 容量: 退回每 tile 讀 L2
+  c_spm_rd:      cover property (s_rq && s_inf);                            // scratchpad 連續讀
+  c_spm_full:    cover property (a_spm && a_cnt == (PW+1)'(PF));
+  c_tile_take:   cover property (take && t_end);                           // 非最後 tile 寫完同拍取下一個 tile
+  c_tile_idle:   cover property (take && wst == W_IDLE && !f_w && $past(wst == W_WR)); // 下一個 tile 晚到: 寫回器先閒置
+  c_nt_ovl:      cover property (fst == F_RUN && pend && !f_pend);          // 下一個 tile 餵入時前一個 tile 待寫回
+  c_new_cmd_pend: cover property (cmd_valid && cmd_ready && wst != W_IDLE && !f_w);  // 新命令進來時前一命令的非最後 tile 仍在寫回
   // ---- 累加 (v6.3.14): 寫回器讀舊的 C ----
   // 埠 0 的佔用: 取線器已發出未拿到 grant 的請求先完成 (請求保持另由 a_rd_hold 檢查); 寫回器讀的是正要寫的 line
   a_lk_f:        assert property (lk_f |-> !w_sel);
@@ -211,4 +242,4 @@ module npu_gemm_cu_sva #(parameter int N = 8,
   cg_mx  u_cg_mx  = new;
 endmodule
 
-bind npu_gemm_cu npu_gemm_cu_sva #(.N(N)) u_sva (.*);
+bind npu_gemm_cu npu_gemm_cu_sva #(.N(N)) u_sva (.*, .run_a(run));

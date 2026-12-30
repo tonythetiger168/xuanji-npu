@@ -19,6 +19,7 @@ module npu_core #(parameter int N = 8, NCU = 4, NB = 4, DEPTH = 1024, QD = 4, NH
   input  logic [25:0] cmd_a_line, cmd_b_line, cmd_c_line, input logic [15:0] cmd_k,
   input  logic cmd_a_signed, cmd_b_signed,
   input  logic cmd_acc, cmd_mx, input logic [25:0] cmd_s_line, input logic cmd_fp, cmd_bf,
+  input  logic [15:0] cmd_nt, input logic [25:0] cmd_b_ts, cmd_c_ts, input logic cmd_spm,
   output logic cpl_valid, input logic cpl_ready, output logic [7:0] cpl_id,
   input  logic [NH-1:0] h_rd_req, input logic [NH-1:0][25:0] h_rd_line, output logic [NH-1:0] h_rd_gnt,
   output logic [NH-1:0][511:0] h_rd_data,
