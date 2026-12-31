@@ -125,14 +125,15 @@ module orca_npu_ss
   wire  x_cv_ok = x_kh != '0 && x_kh <= 4'd7 && x_kw != '0 && x_kw <= 4'd7 && (x_s == 2'd1 || x_s == 2'd2);
   wire  x_gemm = x_ver && x_op == NPU_XOP_GEMM && x_k != '0 && (!xd[15] || x_cv_ok);
   // XDMA: w0 [8] st [10:9] fmt [11] tr; w1 = L2; w2 = 外部; w3 = {n1, n0}; w4 = es1; w5[15:0] = n2; w6 = es2; w7 / w8 = ls1 / ls2
-  //   總 line 數 n0·n1·n2 (各 0 視為 1) 須 <= 65535; 轉置另需 fmt = 0、n2 = 1、n1 為 N 的倍數; 不合法 → NOP
+  //   總 line 數 n0·n1·n2 (各 0 視為 1) 須 <= 65535; 轉置另需 n2 = 1、n1 為 N 的倍數, 且 fmt 改作元素大小 (0 / 1 / 2 =
+  //   1 / 2 / 4 byte, 3 不合法; 轉置不解碼); 不合法 → NOP
   wire [15:0] x_n0 = (xd[96 +: 16] == '0) ? 16'd1 : xd[96 +: 16];
   wire [15:0] x_n1 = (xd[112 +: 16] == '0) ? 16'd1 : xd[112 +: 16];
   wire [15:0] x_n2 = (xd[160 +: 16] == '0) ? 16'd1 : xd[160 +: 16];
   wire [47:0] x_nt = 48'(32'(x_n0) * 32'(x_n1)) * 48'(x_n2);
   wire  x_tr   = xd[11];
   wire  x_dma  = x_ver && x_op == NPU_XOP_DMA && x_nt <= 48'd65535 &&
-                 (!x_tr || (xd[10:9] == 2'd0 && x_n2 == 16'd1 && (x_n1 % 16'(N)) == '0));
+                 (!x_tr || (xd[10:9] != 2'd3 && x_n2 == 16'd1 && (x_n1 % 16'(N)) == '0));
   // K = 0 的 GEMM 不送 npu_core (CU 要求 K >= 1), 與 NOP 相同只回報完成 (C 不變); XCMD 在描述子讀到後決定
   wire h_nop  = head.op == NPU_OP_NOP || (head.op == NPU_OP_XCMD && !x_en) || (x_rdy && !x_gemm && !x_dma) ||
                ((head.op == NPU_OP_GEMM || head.op == NPU_OP_VEC) && head.k == '0);
@@ -227,12 +228,12 @@ module orca_npu_ss
   // c = 2D 列距 (間接: 位址表的 L2 line)。每個通道各有 ICG (在 npu_dma_mc 內)。
   // XDMA (v6.3.18): 欄位取自描述子, 間接不使用
   npu_xdma_t x_xd;
-  assign x_xd = '{x: h_x, tr: h_x && x_tr, n1: h_x ? xd[112 +: 16] : '0, es1: h_x ? xd[128 +: 32] : '0, es2: h_x ? xd[192 +: 32] : '0,
+  assign x_xd = '{x: h_x, tr: h_x && x_tr, tes: (h_x && x_tr) ? xd[10:9] : 2'd0, n1: h_x ? xd[112 +: 16] : '0, es1: h_x ? xd[128 +: 32] : '0, es2: h_x ? xd[192 +: 32] : '0,
                   ls1: h_x ? xd[224 +: 26] : '0, ls2: h_x ? xd[256 +: 26] : '0};
   npu_dma_mc #(.NDC(NDC), .OUT(OUT), .NP(NXP), .TN(N)) u_dma (
     .clk(clk), .rst_n(rst_n), .test_en(test_en),
     .cmd_valid(g_dma), .cmd_ready(d_cmd_ready), .cmd_id(head.id),
-    .cmd_st(h_x ? xd[8] : head.op == NPU_OP_DMA_ST), .cmd_fmt(h_x ? xd[10:9] : head.b[17:16]),
+    .cmd_st(h_x ? xd[8] : head.op == NPU_OP_DMA_ST), .cmd_fmt(h_x ? (x_tr ? 2'd0 : xd[10:9]) : head.b[17:16]),
     .cmd_ext(h_x ? xd[64 +: 32] : head.ext), .cmd_l2(h_x ? xd[32 +: 26] : head.a), .cmd_n(h_x ? x_nt[15:0] : head.k),
     .cmd_cols(h_x ? xd[96 +: 16] : head.b[15:0]), .cmd_stride(head.c),
     .cmd_ind(!h_x && head.b[18]), .cmd_list(head.c), .cmd_xd(x_xd),

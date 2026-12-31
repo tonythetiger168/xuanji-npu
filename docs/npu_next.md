@@ -161,11 +161,14 @@ ST 轉置是反方向 (k 優先的 L2 → 列優先的外部)。
 
 - 緩衝 (v1): 一個 N × 64 B 區塊, 收齊 N 個 line 後轉置送出, 送完才收下一組, 約每 2 拍 1 line。N = 8 每通道 512 B,
   N = 32 每通道 2 KiB。乒乓 (每拍 1 line) 留到量測顯示轉置是瓶頸再做。
-- 限制: tr = 1 時 fmt 須為 0、n2 須為 1、n1 須為 N 的倍數, 否則命令當 NOP。
+- 限制: tr = 1 時 n2 須為 1、n1 須為 N 的倍數, 否則命令當 NOP。
+- 元素大小 (N1 擴充): tr = 1 時 w0[10:9] (fmt) 改作元素大小 log2(byte): 0 = 1 B (INT8 / FP8)、1 = 2 B (BF16 / FP16)、
+  2 = 4 B (FP32 / INT32), 3 不合法 (NOP)。一個 line 有 M = 64 / E 個元素; 區塊仍是 N 列 × 64 B, 寫出 N 個 line,
+  LD 的第 l 個 L2 line 的第 b 個元素 = 外部列 (e % N) 的第 (e / N) 個元素 (e = l·M + b), ST 反向。
 - 讀取順序: 一組內 j 在外、列 r 在內 (外部位址 ext + r·es1 + j), 外部讀回應依序, 所以不需要重排緩衝。
 - 解碼 (fmt) 與轉置不同時使用 (v1); 間接 (gather) 與轉置不同時使用: gather 先到 L2, 再用 L2 → 外部 → L2 的轉置, 或日後加
   L2 → L2 轉置。
-- 元素 2 byte (BF16, GEMM 為 byte-planar)、4 byte (FP32 / INT32 的 C) 的轉置保留 w0 位元, 本版不做。
+- 2 byte 轉置得到的是交錯的 16 bit 元素; GEMM 的 BF16 是 byte-planar 版面, 兩者的轉換屬於 N2 / N3 (GEMM 輸出格式、VEC 存回)。
 
 **驗證**: 形式: 任選一個 (組, j, r, byte) 追蹤其從外部讀回到 L2 寫入的位置與值 (同既有 DMA 的 anyconst 資料完整性);
 subsystem CRV: 隨機 N 的倍數列數、n0、es1、LD 後以一般 GEMM 驗證運算結果 (轉置後的 A × B 與 numpy 一致)。
@@ -222,11 +225,11 @@ subsystem CRV: 隨機 N 的倍數列數、n0、es1、LD 後以一般 GEMM 驗證
 
 | 項目 | 內容 |
 |---|---|
-| 刺激 | `npu_ss_tb`: 隨機 XCMD (約 1/12 批次), 其中約 40% 為 XDMA: LD / ST、n0 / n1 / n2、外部與 L2 的列距 / 面距 (含 0 與重疊)、fmt 解碼; tr = 1 時 n1 為 N 的倍數、n0 隨機; 也送不合法的描述子 (總 line 數 > 65535、tr 配 fmt ≠ 0 / n2 > 1 / n1 不是 N 的倍數), 必須當 NOP |
-| 參考 | 子系統參考模型照描述子逐 line 搬移 (3D 位址公式), 轉置照「元素 (r, c) → L2 byte c·N + r」; 批次結束比對整個 L2 與外部記憶體 |
+| 刺激 | `npu_ss_tb`: 隨機 XCMD (約 1/12 批次), 其中約 40% 為 XDMA: LD / ST、n0 / n1 / n2、外部與 L2 的列距 / 面距 (含 0 與重疊)、fmt 解碼; tr = 1 時 n1 為 N 的倍數、n0 隨機、元素 1 / 2 / 4 byte; 也送不合法的描述子 (總 line 數 > 65535、tr 配元素大小 3 / n2 > 1 / n1 不是 N 的倍數), 必須當 NOP |
+| 參考 | 子系統參考模型照描述子逐 line 搬移 (3D 位址公式), 轉置照「元素 (r, c) → L2 的第 c·N + r 個元素」(元素 1 / 2 / 4 byte); 批次結束比對整個 L2 與外部記憶體 |
 | SVA | 描述子只為隊首的 XCMD 讀、請求保持到 grant、描述子到齊才分派; XGEMM 只進 npu_core、XDMA 只進 DMA、其餘 NOP; XCMD 不卡住分派 |
 | 形式 | 既有 DMA 的資料完整性證明加上轉置: anyconst 選一個 (組, j, r, byte), 追蹤它從外部讀回到 L2 寫入的位置與值 |
-| cover | XGEMM / XDMA / 不合法 → NOP、描述子讀取等 host 埠、描述子到了但目的佇列滿、轉置 LD / ST |
+| cover | XGEMM / XDMA / 不合法 → NOP、描述子讀取等 host 埠、描述子到了但目的佇列滿、轉置 LD / ST × 元素 1 / 2 / 4 byte |
 | mutant | 3D 換面不加面距、L2 列距用成外部列距、轉置的列 / 欄對調、轉置寫回 line 差一、不合法描述子仍執行 |
 
 ### 6.4 效能量測
@@ -254,7 +257,7 @@ INT4 權重 (轉置 / 3D DMA、多 tile); (4) 一個完整的小模型端到端�
 |---|---|---|
 | 前向 GEMM | 可 | INT8 / FP8 / BF16 → FP32 C |
 | softmax + 交叉熵的梯度 | 可 | VEC: exp、recip、RSUM、SUB |
-| dX = dY·Wᵀ、dW = Xᵀ·dY | 部分 | 本版的轉置 DMA 只支援 1 byte 元素 (INT8 / FP8); dY 是 FP32, VEC 不能存成 FP8 (ST 只有 FP32 / BF16), 而 BF16 的 GEMM 是 byte-planar 版面, VEC 存的是交錯的 16 bit, 也沒有 2 byte 轉置 |
+| dX = dY·Wᵀ、dW = Xᵀ·dY | 部分 | 轉置 DMA 支援 1 / 2 / 4 byte 元素 (N1 擴充); dY 是 FP32, VEC 不能存成 FP8 (ST 只有 FP32 / BF16), 而 BF16 的 GEMM 是 byte-planar 版面, VEC 存的是交錯的 16 bit, 2 byte 轉置得到的也是交錯版面 |
 | 啟動函數的反向 (ReLU / GELU) | 部分 | GELU 的導數可用 VEC 的 exp / MUL 算; ReLU 的遮罩需要比較 / 選擇, VEC 沒有這個指令 |
 | SGD 權重更新 (FP32 主權重) | 可 | VEC: LD、MUL、SUB、ST |
 | 更新後的權重轉回 GEMM 格式 | 缺 | 同上: 缺 FP8 量化存回、BF16 byte-planar 版面 |

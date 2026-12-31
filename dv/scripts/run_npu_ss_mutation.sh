@@ -109,7 +109,7 @@ mut dma_n0       $DMA "assign done      = act && (wr == n);" "assign done      =
 mut dma_2d_wrap  $DMA "((cols != '0) && (col == cols - 1'b1));" "((cols != '0) && (col == cols));"           # 2D: 列多一個 line
 mut dma_2d_strd  $DMA "if (e_wrap) begin col <= '0; erow <= erow + 32'(stride); end" "if (e_wrap) begin col <= '0; erow <= erow + 32'(cols); end"   # 2D: 忽略列距
 # ---- npu_dma 載入時解碼 (v6.3.13) ----
-mut dec_fmt_bits $TILE ".cmd_fmt(h_x ? xd[10:9] : head.b[17:16])" ".cmd_fmt(h_x ? xd[10:9] : head.b[16:15])"                                     # 格式欄位位置錯
+mut dec_fmt_bits $TILE ".cmd_fmt(h_x ? (x_tr ? 2'd0 : xd[10:9]) : head.b[17:16])" ".cmd_fmt(h_x ? (x_tr ? 2'd0 : xd[10:9]) : head.b[16:15])"                                     # 格式欄位位置錯
 mut dec_mx_tab   $DMA "8'd4, 8'd6, 8'd8, 8'd12}" "8'd4, 8'd5, 8'd8, 8'd12}"                                                      # E2M1 1.5×2 錯
 mut dec_mx_top   $DMA "8'd4, 8'd6, 8'd8, 8'd12}" "8'd4, 8'd6, 8'd8, 8'd14}"                                               # E2M1 最大值錯
 mut dec_mx_sign  $DMA "(x[3] ? 8'(-m) : m);" "(m);"                               # MXFP4 符號遺失
@@ -164,8 +164,13 @@ mut dma_es1      $DMA "else begin xr <= xr + 1'b1; xrow <= xrow + es1; end
             end else xc <= xc + 1'b1;"                                                                        # 換列不加列距
 mut dma_ls1      $DMA "lrow <= (ls1 != '0) ? lrow + ls1 :" "lrow <= (ls1 != '0) ? lrow + 26'(es1) :"             # L2 列距用成外部列距
 mut dma_ls2      $DMA "lpl  <= (ls2 != '0) ? lpl + ls2 :" "lpl  <= (ls2 != '0) ? lpl + ls1 :"                    # L2 面距錯
-mut dma_tr_swap  $DMA "assign t_dat  = st ? p_st[t_out] : p_ld[t_out];" "assign t_dat  = st ? p_ld[t_out] : p_st[t_out];"   # 轉置方向對調
-mut dma_tr_rc    $DMA "assign p_ld[l][b * 8 +: 8] = tbuf[(l * 64 + b) % TN][((l * 64 + b) / TN) * 8 +: 8];" "assign p_ld[l][b * 8 +: 8] = tbuf[((l * 64 + b) / TN) % TN][((l * 64 + b) % TN) * 8 +: 8];"   # 轉置列 / 欄對調
+mut dma_tr_swap  $DMA "(st ? p_st1[t_out] : p_ld1[t_out]);" "(st ? p_ld1[t_out] : p_st1[t_out]);"   # 轉置方向對調 (1 byte)
+mut dma_tr_e2    $DMA "(tes == 2'd1) ? (st ? p_st2[t_out] : p_ld2[t_out])" "(tes == 2'd1) ? (st ? p_st1[t_out] : p_ld1[t_out])"   # 2 byte 元素當 1 byte 轉置
+mut dma_tr_e4    $DMA "(tes == 2'd2) ? (st ? p_st4[t_out] : p_ld4[t_out])" "(tes == 2'd2) ? (st ? p_st2[t_out] : p_ld2[t_out])"   # 4 byte 元素當 2 byte 轉置
+mut dma_tr_st4   $DMA "(st ? p_st4[t_out] : p_ld4[t_out])" "(st ? p_ld4[t_out] : p_ld4[t_out])"                                     # 4 byte ST 用 LD 的排列
+mut x_tes3       $TILE "(!x_tr || (xd[10:9] != 2'd3 &&" "(!x_tr || ("                                                                # 元素大小 3 (不合法) 仍執行
+mut x_tes_dec    $TILE ".cmd_fmt(h_x ? (x_tr ? 2'd0 : xd[10:9])" ".cmd_fmt(h_x ? (xd[10:9])"                                       # 轉置時把元素大小當成解碼格式
+mut dma_tr_rc    $DMA "assign p_ld1[l][b * 8 +: 8] = tbuf[(l * 64 + b) % TN][((l * 64 + b) / TN) * 8 +: 8];" "assign p_ld1[l][b * 8 +: 8] = tbuf[((l * 64 + b) / TN) % TN][((l * 64 + b) % TN) * 8 +: 8];"   # 轉置列 / 欄對調
 mut dma_tr_grp   $DMA "if (xr == 16'(TN - 1)) begin" "if (xr == 16'(TN - 2)) begin"                              # 轉置一組少讀一列
 mut vec_id       $TILE "      if (v_take) vec_id <= head.id;" "      if (g_vec) vec_id <= head.id;"                                    # 引擎忙碌時也覆寫 id
 mut vec_err_gate $TILE "assign vec_err = v_done && v_derr;" "assign vec_err = v_derr;"                                                  # vec_err 不只在完成拍
