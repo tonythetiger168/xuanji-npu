@@ -308,9 +308,14 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
   // XCMD 描述子 (v6.3.18, docs/npu_next.md §1): XGEMM 欄位
   // XCMD_CTL.EN (v6.3.18): 每個 batch 開始時設定 (DUT 閒置時改); 0 → op 7 是舊的保留命令 (NOP), 描述子不讀
   bit   xen = 1'b1;
+  // x_tog 批次: 所有 op 7 的描述子版本都不符 (EN = 1 時讀描述子後 NOP, EN = 0 時直接 NOP, 兩者都沒有資料效果),
+  // 每拍隨機切換 XCMD_CTL.EN, 包含前一個 XCMD 執行中關掉 EN、下一個 op 7 已排隊 (SVA 檢查不會送出孤立的描述子讀取, e2e 檢查每個 id 恰好完成一次)
+  bit   x_tog = 1'b0;
+  int unsigned n_xflip = 0;
+  always @(posedge clk) if (x_tog && dut.x_st == 2'd0 && dut.go && dut.head.op == NPU_OP_XCMD && dut.x_en_r != dut.xcmd_en) n_xflip++;
   logic xcmd_en = 1'b1;
   // 讀描述子期間 (x_st = X_RD) 偶爾把 EN 拉低一拍: RTL 只在 X_IDLE 取樣, 這個命令仍須照 XCMD 執行
-  always @(posedge clk) xcmd_en <= xen && !(dut.x_st == 2'd1 && rnd(30));
+  always @(posedge clk) xcmd_en <= x_tog ? rnd(50) : (xen && !(dut.x_st == 2'd1 && rnd(30)));
   function automatic xg_t xg_dec(logic [511:0] d);
     xg_t x;
     logic [3:0] kh, kw; logic [1:0] st;
@@ -333,6 +338,9 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
   endfunction
   int unsigned n_xcvg_gen = 0, n_xcvg = 0, n_xof = 0, n_xv1r = 0, n_xofacc = 0;   // n_xofacc: 版本 2、輸出格式 ≠ 0 且累加 (必須 NOP)   // n_xv1r: 版本 1 且 w12 / w13 非 0 (必須忽略)
   int unsigned n_xg = 0, n_xg_mt = 0, n_xnop = 0, n_xd = 0, n_xtr = 0, n_xcv = 0, n_xtr_e[3] = '{0, 0, 0};
+  int unsigned n_xtr_b[2][3];                 // 轉置: [LD / ST][元素 1 / 2 / 4 byte], 定向批次後六格都必須 > 0
+  int unsigned x_trk = 0;                     // 定向合法轉置輪替 LD / ST × 1 / 2 / 4 byte
+  bit x_dir_ran = 0;
   // XDMA 描述子 (v6.3.18): 欄位與合法性 (同 orca_npu_ss); 每個外部 line 的 (外部, L2) 位址表
   typedef struct { bit ok, st, tr; int fmt, tes, n0, n1, n2; logic [31:0] ext, es1, es2; logic [25:0] l2, ls1, ls2; } xd_t;
   function automatic xd_t xd_dec(logic [511:0] d);
@@ -798,20 +806,21 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       logic [31:0] eb;
       bit xlong, xl13;
       xlong = (x_dir == 13 || x_dir == 9); xl13 = (x_dir == 13);           // 定向長 XDMA LD: n0 > 4096 (13) / n1 > 64 (9), 計數器高位元
-      st = rnd(45); tr = rnd(35); if (x_dir > 0) begin tr = (x_dir % 4 != 1); if (tr) st = (x_dir % 8 == 2); end if (xlong) begin st = 0; tr = 0; end
+      st = rnd(45); tr = rnd(35); if (x_dir > 0) begin x_dir_ran = 1; tr = (x_dir % 4 != 1); if (tr) st = (x_dir % 8 == 2); if (tr && x_dir % 4 == 2) st = (x_trk / 3) % 2; end if (xlong) begin st = 0; tr = 0; end
       n0 = rnd(20) ? 1 : ur(1, 4); n2 = tr ? (rnd(90) ? 1 : 2) : (rnd(40) ? 1 : ur(2, 3)); if (x_dir > 0) n2 = 1;
       n1 = tr ? (rnd(90) ? N * ur(1, 2) : N + 1) : ur(1, 5); if (x_dir > 0 && tr) n1 = (x_dir % 4 == 0 && x_dir != 4) ? N * ur(1, 2) + ur(1, N - 1) : N;
       d = {16{$urandom()}};
       d[7:0] = {NPU_XD_VER, NPU_XOP_DMA}; d[8] = st;
-      if (rnd(8)) d[7:4] = NPU_XD_VER2 + 4'(ur(1, 14));        // 描述子版本不符 → NOP
+      if (x_dir == 0 && rnd(8)) d[7:4] = NPU_XD_VER2 + 4'(ur(1, 14));   // 描述子版本不符 → NOP
       d[10:9] = (!st && rnd(40)) ? 2'(ur(1, 3)) : 2'd0; if (tr) d[10:9] = rnd(92) ? 2'(ur(0, 2)) : 2'd3;
       d[11] = tr; m = (d[10:9] != 0 && !st && !tr) ? 2 : 1;
       d[96 +: 16] = (n0 == 1 && rnd(50)) ? 16'd0 : 16'(n0); d[112 +: 16] = (n1 == 1 && rnd(50)) ? 16'd0 : 16'(n1);
       d[160 +: 32] = {16'($urandom()), (n2 == 1 && rnd(50)) ? 16'd0 : 16'(n2)};
-      if (rnd(4) || (x_dir > 0 && x_dir % 4 == 1 && !xlong)) begin d[96 +: 16] = 16'(ur(300, 2000)); d[112 +: 16] = 16'(ur(300, 2000));
+      if ((!(x_dir > 0 && tr) && rnd(4)) || (x_dir > 0 && x_dir % 4 == 1 && !xlong)) begin d[96 +: 16] = 16'(ur(300, 2000)); d[112 +: 16] = 16'(ur(300, 2000));
         case (ur(0, 3)) 0: d[160 +: 16] = 16'($urandom()); 1: begin d[96 +: 32] = '1; d[160 +: 16] = '1; end default: ; endcase   // n2 / 乘積高位元
       end   // 總 line 數過大 → NOP
-      if (x_dir > 0 && tr) d[10:9] = (x_dir == 4) ? 2'd3 : 2'(x_dir % 3);   // 定向轉置: 元素 1 / 2 / 4 byte (LD / ST), x_dir = 4: 元素大小 3 (NOP)
+      if (x_dir > 0 && tr) d[10:9] = (x_dir == 4) ? 2'd3 : (x_dir % 4 == 2) ? 2'(x_trk % 3) : 2'(x_dir % 3);
+      if (x_dir > 0 && tr && x_dir % 4 == 2) x_trk++;   // 定向轉置: 元素 1 / 2 / 4 byte (LD / ST), x_dir = 4: 元素大小 3 (NOP)
       if (x_dir > 0) x_dir--;
       case (ur(0, 4)) 0: d[128 +: 32] = 32'(n0); 1: d[128 +: 32] = 32'(ur(0, n0)); 2: d[128 +: 32] = 32'd0; default: d[128 +: 32] = 32'(n0 + ur(1, 8)); endcase
       d[192 +: 32] = rnd(20) ? 32'(ur(0, 3)) : 32'(n1) * d[128 +: 32] + 32'(ur(0, 9));
@@ -837,6 +846,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       d[64 +: 32] = eb;
       d[32 +: 26] = pick_l2(n2 * n1 * (n0 * m + 12) + 16);
     end
+    if (x_tog) d[7:4] = NPU_XD_VER2 + 4'(ur(1, 14));      // x_tog: 版本不符 → 不論 EN 都是 NOP
     pl = pick_l2(1);
     // 約 30%: 描述子在產生時以後門放進 L2 (批次開始前寫入; 該 line 不得被本批次先前的命令讀寫), 不需要 DMA_LD,
     // 所以 XCMD 可以不等待 (wt = 0)
@@ -858,7 +868,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       xd_t y = xd_dec(d);
       if (x.ok) begin n_xg++; n_xg_mt += (x.nt > 1); n_xcv += d[15]; n_xcvg += d[15] && (d[352 +: 4] != 1 || d[356 +: 4] != 1 || d[360 +: 2] != 1 || x.nt > 1);
         n_xof += (x.of != 0); n_xv1r += (d[7:4] == NPU_XD_VER && (d[384 +: 32] != 0 || d[416 +: 32] != 0)); end
-      else if (y.ok) begin n_xd++; n_xtr += y.tr; if (y.tr) n_xtr_e[y.tes]++; end
+      else if (y.ok) begin n_xd++; n_xtr += y.tr; if (y.tr) begin n_xtr_e[y.tes]++; n_xtr_b[y.st][y.tes]++; end end
       else begin
         logic [511:0] d0;
         n_xnop++;
@@ -1153,7 +1163,8 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     test_en = rnd(15);
     focus = -1;
     if (cdv) cdv_bias(ncmd, mode, p_wt);                         // coverage-driven: 偏向尚未命中的 bin
-    if (x_dir > 0) begin mode = 0; if (ncmd < 30) ncmd = 30; end   // 定向 XDMA 需要混合模式
+    if (x_tog) begin mode = 0; if (ncmd < 40) ncmd = 40; end
+    if (x_dir > 0) begin mode = 0; if (ncmd < 30 + 2 * x_dir) ncmd = 30 + 2 * x_dir; end   // 定向 XDMA 需要混合模式, 且要夠長讓每個定向 XCMD 都送出
     if (big) begin p_rgnt = 100; p_wgnt = 100; p_rv = 100; p_out = 0; end   // 長 DMA: 外部埠全速
     for (int i = 0; i < 8; i++) hot_l2[i] = 26'(ur(0, LINES - 1));
     for (int i = 0; i < 6; i++) hot_ext[i] = $urandom();
@@ -1171,7 +1182,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     ids.shuffle();
     prog.delete(); prog_pos.delete(); cpl_pos.delete(); pidx = 0; ncpl = 0;
     acc_clear(); foreach (bt_l2[q]) bt_l2[q] = 0;
-    xen = (x_dir > 0) || !rnd(10);                          // 約 10% 的 batch: op 7 = 舊的 NOP (XCMD_CTL.EN = 0)
+    xen = x_tog || (x_dir > 0) || !rnd(10);                          // 約 10% 的 batch: op 7 = 舊的 NOP (XCMD_CTL.EN = 0)
     vec_err_exp = 0; vec_err_got = 0;
     for (int i = 0; i < ncmd; i++) begin
       if (!big && mode == 1 && i + 1 < ncmd && rnd(8)) begin                                   // GEMM 突發中的 XGEMM (v6.3.18)
@@ -1222,7 +1233,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
         else ref_exec(c0);
         continue;
       end
-      if (!big && mode == 0 && i + 1 < ncmd && (x_dir > 0 || rnd(12))) begin                  // DMA_LD 描述子 + XCMD (v6.3.18)
+      if (!big && mode == 0 && i + 1 < ncmd && (x_dir > 0 || rnd(x_tog ? 70 : 12))) begin                  // DMA_LD 描述子 + XCMD (v6.3.18)
         npu_tile_cmd_t c0, c1;
         bit bd;
         gen_xcmd(ids[i], ids[i + 1], p_wt, c0, c1, bd);
@@ -1721,9 +1732,10 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     else if (cdv) begin                                    // 跑到端到端 coverage 全部命中 (最多 nb 個 batch) 再多跑 5 個
       int extra = 5;
       for (int b = 0; b < int'(nb) && extra > 0; b++) begin
-        if (b == 3) x_dir = 16;                          // 定向 XCMD 批次 (同一般模式的 b == 11)
+        if (b == 3) x_dir = 24;                          // 定向 XCMD 批次 (同一般模式的 b == 11)
+        if (b == 5) x_tog = 1;                           // EN 隨機切換批次
         batch(ur(nc / 2, nc));
-        x_dir = 0;
+        x_dir = 0; x_tog = 0;
         if (cdv_holes() == 0) begin if (cdv_closed_at < 0) cdv_closed_at = b + 1; extra--; end
       end
       $display("CDV: e2e bins %0d, holes %0d, closed after %0d batches", $bits(dut.u_e2e.hit), cdv_holes(), cdv_closed_at);
@@ -1737,15 +1749,20 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       pl.delete(); pl.push_back(pr == 5 ? 7 : pr); if (b == 13) pl.push_back(5); if (b == 3) pl.push_back(6);
       foreach (pl[i]) fill_all(pl[i]);
     end else begin
-      if (b == 11) x_dir = 16;                      // 定向: 不合法的 XDMA 描述子 (轉置列數 / 總 line 數) 必須當 NOP
+      if (b == 12) x_tog = 1;                       // EN 隨機切換批次 (含已排隊的 op 7)
+      if (b == 11) x_dir = 24;                      // 定向: 不合法的 XDMA 描述子 (轉置列數 / 總 line 數) 必須當 NOP
       batch((b % 5 == 0) ? 1 + ur(0, 3) : ur(nc / 2, nc), b == 1 && !$test$plusargs("no_big"));
-      x_dir = 0;
+      x_dir = 0; x_tog = 0;
     end
     vec_k0();
     $display("NPUSS: XGEMM with output format (BF16 / FP8, descriptor version 2) %0d; version 1 with non-zero w12 / w13 (ignored) %0d; with acc (NOP) %0d", n_xof, n_xv1r, n_xofacc);
     $display("NPUSS: N=%0d NCU=%0d NB=%0d seed=%0d batches=%0d cmds=%0d (KV %0d MOE %0d XGEMM %0d (multi-tile %0d conv %0d, general %0d) XDMA %0d (transpose %0d: 1/2/4 B %0d/%0d/%0d) XCMD-NOP %0d) resets=%0d errors=%0d",
              N, NCU, NB, seed, n_batch, n_cmds, n_kv, n_moe, n_xg, n_xg_mt, n_xcv, n_xcvg, n_xd, n_xtr, n_xtr_e[0], n_xtr_e[1], n_xtr_e[2], n_xnop, n_rst, n_err);
     if (n_batch >= 20 && (n_xg == 0 || n_xg_mt == 0 || n_xnop == 0 || n_xd == 0 || n_xtr == 0 || n_xcvg == 0 || (N >= 8 && (n_xof == 0 || n_xv1r == 0 || n_xofacc == 0)))) begin $display("ERROR: XCMD not exercised"); n_err++; end
+    $display("NPUSS: transpose LD 1/2/4 B %0d/%0d/%0d  ST 1/2/4 B %0d/%0d/%0d", n_xtr_b[0][0], n_xtr_b[0][1], n_xtr_b[0][2], n_xtr_b[1][0], n_xtr_b[1][1], n_xtr_b[1][2]);
+    if (x_dir_ran) foreach (n_xtr_b[i, j]) if (n_xtr_b[i][j] == 0) begin $display("ERROR: transpose %s %0d B not exercised", i ? "ST" : "LD", 1 << j); n_err++; end
+    $display("NPUSS: XCMD_CTL.EN flips with op 7 at the queue head in X_IDLE: %0d", n_xflip);
+    if (n_batch >= 20 && n_xflip == 0) begin $display("ERROR: XCMD_CTL.EN toggle with queued op 7 not exercised"); n_err++; end
     if (n_err == 0) $display("TB PASS"); else $display("TB FAIL");
     $finish;
   end

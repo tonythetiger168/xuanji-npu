@@ -149,7 +149,8 @@ mut ss_cv_row    $CU "if (cv_wrap) rowb <= rowb + 32'(cv_rs);" "if (cv_wrap) row
 mut ss_cv_tx     $CU "tb + (s2_r ? 32'(2 * N) : 32'(N));" "tb + 32'(N);"                                        # 同列下一個 tile 的起點不乘 S
 mut x_en_off     $TILE "  wire  h_x    = head.op == NPU_OP_XCMD && x_en;" "  wire  h_x    = head.op == NPU_OP_XCMD;"   # XCMD_CTL.EN = 0 仍讀描述子 (v6.3.18)
 mut x_en_nop     $TILE "(head.op == NPU_OP_XCMD && !x_en) ||" "1'b0 ||"                                           # EN = 0 的 op 7 不完成
-mut x_en_samp    $TILE "      if (x_st == X_IDLE) x_en <= xcmd_en;" "      x_en <= xcmd_en;"                    # 讀描述子中途跟著改 (SVA a_x_en_hold)
+mut x_en_samp    $TILE "      if (x_st == X_IDLE) x_en_r <= xcmd_en;" "      x_en_r <= xcmd_en;"                # 讀描述子中途跟著改 (SVA a_x_en_hold)
+mut x_en_idle    $TILE "  wire  x_en   = (x_st == X_IDLE) ? xcmd_en : x_en_r;" "  wire  x_en   = x_en_r;"        # X_IDLE 用前一個命令的舊 EN (已排隊 op 7 先送出描述子讀取再變 NOP)
 mut x_ver_chk    $TILE "  wire        x_ver = xd[7:4] == NPU_XD_VER || xd[7:4] == NPU_XD_VER2;" "  wire        x_ver = 1'b1;"   # 描述子版本不檢查
 mut x_ver2_no    $TILE "  wire        x_ver = xd[7:4] == NPU_XD_VER || xd[7:4] == NPU_XD_VER2;" "  wire        x_ver = xd[7:4] == NPU_XD_VER;"   # 版本 2 當成不合法
 [ $N -ge 8 ] && mut x_v1_of $TILE "  wire        x_v2 = xd[7:4] == NPU_XD_VER2;" "  wire        x_v2 = 1'b1;"   # 版本 1 也解讀輸出格式 (保留位元)
