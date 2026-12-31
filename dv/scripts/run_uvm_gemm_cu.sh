@@ -3,12 +3,14 @@
 #   SVA / 功能 coverage: dv/npu/npu_gemm_cu_sva.sv (bind, 與 SV 測試平台共用); FSM: dv/scripts/gen_fsm_cov.py (pyslang) 產生的 cover。
 #   報告: line / branch / expr / toggle / fsm_state / fsm_arc + covergroup + SVA cover, 套用 dv/npu/waivers.txt + waivers_<cfg>.txt。
 # 需求: pip install cocotb==2.1.* pyuvm==5.0.* pyslang==12.1.0
-# 用法: dv/scripts/run_uvm_gemm_cu.sh <npu0|npu1|npu4|...> [seeds=4] [cmds=120]   (RESUME=1: 保留建置, 原始碼未變不重建)
+# 用法: dv/scripts/run_uvm_gemm_cu.sh <npu0|npu1|npu4|...> [seeds=4] [cmds=120]   (RESUME=1: 建置清單與執行檔 sha256 都沒變才沿用執行檔; REPORT_ONLY 不支援, 在動任何檔案之前直接拒絕)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 . dv/scripts/npu_cfg.sh
 CFG=${1:-npu1}; NS=${2:-4}; NC=${3:-120}
 npu_cfg "$CFG"
+# 這個 runner 沒有唯讀報告模式: REPORT_ONLY 一律拒絕, 而且在任何 rm / mkdir / 建置之前 (既有結果不動)
+if [ -n "${REPORT_ONLY:-}" ] && [ "${REPORT_ONLY}" != 0 ]; then echo "##### uvm gemm_cu $CFG: REPORT_ONLY is not supported by this runner (nothing was run or changed)"; exit 1; fi
 B=$PWD/build/uvm_gemm_cu_$CFG; [ "${RESUME:-0}" = 1 ] || rm -rf "$B"; mkdir -p "$B"; rm -f "$B"/cov_*.dat
 RTL="rtl/common/npu_pkg.sv rtl/common/clock_gate.sv rtl/fp/fp_from_int.sv rtl/fp/fp_add.sv rtl/fp/fp_narrow.sv rtl/fp/fp_small_enc.sv
      rtl/npu/npu_pe_mac.sv rtl/npu/npu_mma.sv rtl/npu/npu_gemm_cu.sv"
@@ -31,15 +33,25 @@ class V(Verilator):
         man = Path(self.build_dir) / 'build.manifest'
         cur = manifest(self)
         # RESUME: 只有建置清單 (所有原始碼 / include 目錄內容的 sha256、Verilator 版本、建置參數) 完全相同才沿用執行檔
-        if os.environ.get('RESUME') == '1' and exe.exists() and man.exists() and man.read_text() == cur:
-            print('RESUME: build manifest unchanged, reusing', exe)
+        # 清單最後一行記錄建置完成時執行檔的 sha256: 執行檔被換掉 / 改過也會重建
+        if os.environ.get('RESUME') == '1' and exe.exists() and man.exists() and man.read_text() == cur + 'exe ' + fsha(exe) + '\n':
+            print('RESUME: build manifest and executable digest unchanged, reusing', exe)
             return []
         if man.exists():
             man.unlink()
         cmds = super()._build_command()
         cmds[0] = [a for a in cmds[0] if a != '--public-flat-rw']
-        self._man = (man, cur)
+        self._man = (man, cur, exe)
         return cmds
+
+
+def fsha(f):
+    import hashlib
+    h = hashlib.sha256()
+    with open(f, 'rb') as fp:
+        for blk in iter(lambda: fp.read(1 << 20), b''):
+            h.update(blk)
+    return h.hexdigest()
 
 
 def manifest(r):
@@ -62,7 +74,7 @@ r.build(sources=e['UVM_SRC'].split(), hdl_toplevel='gemm_cu_top', includes=['rtl
         build_args=['--assert', '--coverage', '--coverage-max-width', '32768', '-Wno-fatal', '-Wno-lint', '-Wno-style',
                     '-j', e.get('JOBS', '4'), '--timing', '-CFLAGS', '-O1'])
 if getattr(r, '_man', None):
-    r._man[0].write_text(r._man[1])                    # 建置成功後才寫清單
+    r._man[0].write_text(r._man[1] + 'exe ' + fsha(r._man[2]) + '\n')   # 建置成功後才寫清單 (含執行檔 sha256)
 runs = [('s%d' % s, s, nc, []) for s in range(1, ns + 1)] + [('rand1', 51, nc // 2, ['+verilator+rand+reset+2', '+verilator+seed+1'])]
 bad = npass = 0
 import time, xml.etree.ElementTree as ET
