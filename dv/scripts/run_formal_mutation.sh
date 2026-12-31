@@ -5,11 +5,16 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
-# 每次執行一個新的目錄 (不刪前一次的證據): build/formal_mut/<UTC 時間>-<commit>, latest 指向最新一次
-GEN=$(date -u +%Y%m%dT%H%M%SZ)-$(git rev-parse --short=12 HEAD 2>/dev/null || echo nogit)$(git diff --quiet 2>/dev/null || echo -dirty)
-M=build/formal_mut/$GEN; mkdir -p $M; ln -sfn $GEN build/formal_mut/latest
-{ echo "generation $GEN"; echo "commit $(git rev-parse HEAD 2>/dev/null)"; echo "argv $0 $*"; echo "ONLY=${ONLY:-} BMC_DEPTH=${BMC_DEPTH:-}";
-  for t in sby sv2v yosys-abc; do echo "tool $t $(command -v $t) $(sha256sum $(command -v $t) 2>/dev/null | cut -d' ' -f1)"; done; } > $M/receipt.txt
+# 每次執行一個新的目錄 (mktemp 獨佔建立, 並行執行不會共用; 不刪前一次的證據); 跑完才把 latest 原子地指過來
+if [ -z "${SELFTEST:-}" ]; then
+mkdir -p build/formal_mut
+M=$(mktemp -d "build/formal_mut/$(date -u +%Y%m%dT%H%M%SZ)-$(git rev-parse HEAD 2>/dev/null || echo nogit)$(git diff --quiet 2>/dev/null || echo -dirty).XXXXXX") || exit 2
+GEN=$(basename $M)
+fi
+[ -z "${SELFTEST:-}" ] && { echo "generation $GEN"; echo "commit $(git rev-parse HEAD 2>/dev/null)"; echo "argv $0 $*"; echo "ONLY=${ONLY:-} BMC_DEPTH=${BMC_DEPTH:-}";
+  for t in sby sv2v yosys-abc yowasp-yosys z3; do echo "tool $t $(command -v $t) $(sha256sum $(command -v $t) 2>/dev/null | cut -d' ' -f1)"; done
+  echo "depth policy: BMC depth npu_dma / npu_ss_dma ${BMC_DEPTH:-8} (ind_nohold 10), other blocks ${BMC_OTHER:-10}, prove-error fallback ${BMC_PLAIN:-12};"
+  echo "  depth 16 / 30 configurations of earlier runs: baseline NOT_RUN (timed out at 30 min), nothing here is claimed at those depths"; } > $M/receipt.txt
 nk=0; nt=0; surv=0; nu=0
 declare -A BASE                          # 實際用到的 BMC 設定 (區塊|define|深度|extra): 最後逐一跑無 mutant 的基準
 mut() {   # block rtl name old new
@@ -37,18 +42,20 @@ PY
   #   INCONCLUSIVE= 逾時 / 工具錯誤 (non-pass)
   local st why log=$M/$n/sby.log
   if grep -qE "DONE \(FAIL" $log && ! [[ "$b" =~ ^(npu_l2_xbar|npu_ss_dma|npu_dma|npu_rr_lock|npu_dma_mc)$ ]]; then
-    st=killed; why="prove basecase counterexample"
+    local tr; tr=$(ls $M/$n/${b}_prove/engine_*/trace*.vcd 2>/dev/null | head -1)
+    if [ -n "$tr" ] && [ -s "$tr" ]; then st=killed; why="prove basecase counterexample (${tr#$M/})"
+    else st=INCONCLUSIVE; why="prove FAIL but no counterexample trace file"; fi
   elif grep -qE "DONE \((FAIL|UNKNOWN)" $log; then
     # 歸納失敗 (或含輔助不變式的區塊): 以 BMC 確認真的反例。輔助不變式引用內部狀態的區塊拿掉輔助不變式, 只看埠層級性質
     local def=""; [[ "$b" =~ ^(npu_l2_xbar|npu_ss_dma|npu_dma|npu_rr_lock|npu_dma_mc)$ ]] && def="-DFORMAL_NO_HELPER"
     sv2v -DFORMAL -DFORMAL_TOP_$b $def -E Assert -Irtl/common rtl/common/npu_pkg.sv $extra $M/$n.sv > $M/$n/bmc_$b.v
     local d=${BMC_OTHER:-10}; [[ "$b" =~ ^(npu_ss_dma|npu_dma)$ ]] && d=${BMC_DEPTH:-8}
-    BASE["$b|$def|$d|$extra"]=1
+    BASE["$b|$def|$d|$extra|$f"]=1
     abc_bmc $M/$n $b $d; st=$BMC_ST; why=$BMC_WHY
     [ "$st" = nocex ] && { st=UNKNOWN; why="induction only; BMC depth $d found no counterexample"; }
   elif grep -q "DONE (PASS" $log; then st=SURVIVED; why="prove PASS"
   else
-    BASE["$b||${BMC_PLAIN:-12}|$extra"]=1
+    BASE["$b||${BMC_PLAIN:-12}|$extra|$f"]=1
     abc_bmc_plain $M/$n $b ${BMC_PLAIN:-12}; st=$BMC_ST; why="prove timeout/error; $BMC_WHY"
     [ "$st" = nocex ] && st=INCONCLUSIVE
   fi
@@ -66,10 +73,18 @@ abc_run() {   # dir depth -> BMC_ST (killed / nocex / INCONCLUSIVE), BMC_WHY
     aig=$md/design_aigfix.aig
   fi
   if [ -z "$aig" ] || [ ! -s "$aig" ]; then BMC_ST=INCONCLUSIVE; BMC_WHY="no AIGER model (sby error, see bmc.log)"; return; fi
-  echo "abc argv: yosys-abc -c 'read_aiger $aig; fold; strash; bmc3 -F $d -v; write_cex -a $dir/cex.aiw'" >> $dir/argv.txt
-  timeout 1800 yosys-abc -c "read_aiger $aig; fold; strash; bmc3 -F $d -v; write_cex -a $dir/cex.aiw" > $dir/abc.log 2>&1
+  rm -f $dir/cex.aiw
+  echo "abc argv: yosys-abc -c 'read_aiger $aig; fold; strash; bmc3 -F $d -v; write_cex -a -t $dir/cex.aiw'" >> $dir/argv.txt
+  timeout 1800 yosys-abc -c "read_aiger $aig; fold; strash; bmc3 -F $d -v; write_cex -a -t $dir/cex.aiw" > $dir/abc.log 2>&1
   local rc=$?; echo "abc rc $rc" >> $dir/argv.txt
   classify_abc $dir/abc.log $rc $d
+  if [ "$BMC_ST" = killed ]; then   # 反例必須能在另一個 ABC 行程裡, 對同一個 AIGER 模型讀回並重放成功
+    timeout 600 yosys-abc -c "read_aiger $aig; fold; strash; read_cex $dir/cex.aiw" > $dir/replay.log 2>&1; local rr=$?
+    echo "abc replay argv: yosys-abc -c 'read_aiger $aig; fold; strash; read_cex $dir/cex.aiw' rc $rr" >> $dir/argv.txt
+    if [ ! -s $dir/cex.aiw ] || [ $rr -ne 0 ] || ! grep -q "Counter-example verification succeeded" $dir/replay.log; then
+      BMC_ST=INCONCLUSIVE; BMC_WHY="BMC reported a counterexample but witness cex.aiw missing or replay failed (replay.log)"
+    else BMC_WHY="$BMC_WHY, replayed"; fi
+  fi
 }
 # ABC 結果分類 (也供離線自我測試): 反例 / 跑滿 d 拍且 rc = 0 才算沒有反例 / 其餘 (工具錯誤、逾時、提早結束) 都不算
 classify_abc() {   # log rc depth -> BMC_ST, BMC_WHY
@@ -78,6 +93,8 @@ classify_abc() {   # log rc depth -> BMC_ST, BMC_WHY
     BMC_ST=killed; BMC_WHY="BMC counterexample ($(grep -oE 'frame [0-9]+' $log | head -1), witness cex.aiw)"
   elif [ "$rc" -eq 0 ] && grep -qE "^No output asserted in $d frames\." $log; then
     BMC_ST=nocex; BMC_WHY="no counterexample in all $d frames"
+  elif [ "$rc" -eq 0 ] && grep -qE "^Explored all reachable states after completing [0-9]+ frames\." $log && ! grep -q "was asserted" $log; then
+    BMC_ST=nocex; BMC_WHY="all reachable states explored ($(grep -oE 'completing [0-9]+ frames' $log | head -1)), no counterexample"
   else BMC_ST=INCONCLUSIVE; BMC_WHY="abc rc=$rc, no counterexample and depth $d not completed (abc.log)"; fi
 }
 abc_bmc() {   # dir block depth: 用 bmc_<block>.v (可能拿掉輔助不變式)
@@ -88,18 +105,22 @@ abc_bmc() {   # dir block depth: 用 bmc_<block>.v (可能拿掉輔助不變式)
   abc_run $dir $d
 }
 abc_bmc_plain() { local dir=$1 b=$2; cp $dir/$b.v $dir/bmc_$b.v; abc_bmc $dir $b $3; }
+# manifest: 相對路徑 + 完整 sha256, 先寫到目錄外的暫存檔再搬進來 (不含 manifest 自己); 排除暫存檔
+mkman() {   # rel-dir [extra rel files...] -> <rel-dir>/manifest.txt, 印出其 sha256
+  local d=$1; shift; local t; t=$(mktemp "$M/.man.XXXXXX")
+  ( cd $M && { for f in "$@"; do [ -f "$f" ] && sha256sum "$f"; done
+               find "$d" -type f ! -name manifest.txt ! -name '*.tmp' ! -name '.man.*' ! -path '*/src/*' -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum; } ) > $t
+  mv -f $t $M/$d/manifest.txt; sha256sum $M/$d/manifest.txt | cut -d' ' -f1
+}
 record() {   # name status reason: 每個 mutant 的檔案清單 + 完整 sha256 寫進 <name>/manifest.txt, 收據記 manifest 的 sha256
-  local h
-  ( cd $M && { [ -f $1.sv ] && sha256sum $1.sv; find $1 -maxdepth 1 -type f -print0 | sort -z | xargs -0 -r sha256sum;
-               find $1 -path '*/engine_*/*' -type f \( -name '*.vcd' -o -name '*.yw' -o -name '*.aiw' \) -print0 | sort -z | xargs -0 -r sha256sum; } > $1/manifest.txt ) 2>/dev/null
-  h=$(sha256sum $M/$1/manifest.txt 2>/dev/null | cut -d' ' -f1)
+  local h; h=$(mkman "$1" "$1.sv")
   printf '%-34s %-17s %s  manifest-sha256:%s\n' "$1" "$2" "$3" "$h" >> $M/receipt.txt
   echo "$1: $2 ($3)"
   case $2 in killed) nk=$((nk + 1)) ;; UNKNOWN) nu=$((nu + 1)); surv=1 ;; *) surv=1 ;; esac
 }
-# 離線自我測試 (SELFTEST=1): ABC 結果分類的負向 / 正向樣本, 不跑任何工具
+# 離線自我測試 (SELFTEST=1, 函式定義之後才執行): ABC 結果分類的負向 / 正向樣本, 不跑任何工具
 if [ -n "${SELFTEST:-}" ]; then
-  T=$(mktemp -d); bad=0
+  T=$(mktemp -d /tmp/fmut_selftest.XXXXXX); bad=0   # 只用獨立的暫存目錄, 不碰 build/formal_mut
   chk() { printf '%s\n' "$1" > $T/l; classify_abc $T/l $2 $3; [ "$BMC_ST" = "$4" ] && echo "selftest ok: $5" || { echo "selftest FAIL: $5 -> $BMC_ST"; bad=1; }; }
   chk "Output 0 of miter \"x\" was asserted in frame 3. Time = 0.1 sec" 0 8 killed "counterexample"
   chk "No output asserted in 8 frames. Resource limit reached (conf limit 0). Time = 30 sec" 0 8 nocex "full depth, no counterexample"
@@ -107,7 +128,16 @@ if [ -n "${SELFTEST:-}" ]; then
   chk "No output asserted in 8 frames." 124 8 INCONCLUSIVE "timeout rc"
   chk "Cannot open input file" 0 8 INCONCLUSIVE "tool error"
   chk "" 1 8 INCONCLUSIVE "empty log"
-  rm -rf $T $M; [ -L build/formal_mut/latest ] && rm -f build/formal_mut/latest; exit $bad
+  chk "Explored all reachable states after completing 2 frames.  Time = 70 sec" 0 12 nocex "state space exhausted before depth"
+  chk "Explored all reachable states after completing 2 frames." 124 12 INCONCLUSIVE "exhausted but rc != 0"
+  # manifest: 正向 (剛寫好要驗得過、不含自己), 負向 (改內容 / 刪檔都要驗不過)
+  M=$T; mkdir -p $T/m/sub; echo a > $T/m/x.log; echo b > $T/m/sub/cex.aiw; mkman m > /dev/null
+  vm() { (cd $T && sha256sum --quiet --strict -c m/manifest.txt > /dev/null 2>&1); }
+  vm && echo "selftest ok: fresh manifest verifies" || { echo "selftest FAIL: fresh manifest"; bad=1; }
+  grep -q "manifest.txt" $T/m/manifest.txt && { echo "selftest FAIL: manifest lists itself"; bad=1; } || echo "selftest ok: manifest excludes itself"
+  echo c > $T/m/x.log; vm && { echo "selftest FAIL: modified file not detected"; bad=1; } || echo "selftest ok: modified file detected"
+  echo a > $T/m/x.log; rm $T/m/sub/cex.aiw; vm && { echo "selftest FAIL: missing file not detected"; bad=1; } || echo "selftest ok: missing file detected"
+  rm -rf "$T"; exit $bad
 fi
 D=rtl/npu/npu_ss_dma.sv
 mut npu_ss_dma $D done_early  "assign done      = act && (wr == n);" "assign done      = act && (iss == n);"
@@ -254,15 +284,22 @@ mut orca_npu_ss $T vec_oc      "if (v_take) vec_id <= head.id;" "if (g_vec) vec_
 # 基準: 每個實際用過的 BMC 設定 (區塊 × 輔助不變式 × 深度 × 檔案) 在不植入錯誤時必須跑滿深度且沒有反例, 否則該設定下的 BMC kill 不可信
 nb=0
 for key in "${!BASE[@]}"; do
-  IFS='|' read -r b def d extra <<< "$key"; nb=$((nb + 1))
+  IFS='|' read -r b def d extra f <<< "$key"; nb=$((nb + 1))
   bd=$M/base.$b.${def:+nohelper.}d$d; mkdir -p $bd
-  sv2v -DFORMAL -DFORMAL_TOP_$b $def -E Assert -Irtl/common rtl/common/npu_pkg.sv $extra rtl/npu/$b.sv > $bd/bmc_$b.v
+  sv2v -DFORMAL -DFORMAL_TOP_$b $def -E Assert -Irtl/common rtl/common/npu_pkg.sv $extra $f > $bd/bmc_$b.v || { echo "baseline $b: sv2v FAIL"; surv=1; }
   abc_bmc $bd $b $d
   if [ "$BMC_ST" = nocex ]; then st=baseline-ok; else st=baseline-FAIL; surv=1; fi
   echo "baseline $b ${def:-with-helpers} depth $d: $st ($BMC_WHY)"
-  ( cd $M && find $(basename $bd) -maxdepth 1 -type f -print0 | sort -z | xargs -0 -r sha256sum > $(basename $bd)/manifest.txt )
-  printf '%-34s %-17s %s  manifest-sha256:%s\n' "$(basename $bd)" "$st" "$BMC_WHY" "$(sha256sum $bd/manifest.txt | cut -d' ' -f1)" >> $M/receipt.txt
+  printf '%-34s %-17s %s  manifest-sha256:%s\n' "$(basename $bd)" "$st" "$BMC_WHY" "$(mkman "$(basename $bd)")" >> $M/receipt.txt
 done
+# 證據檢查: 每份 manifest 都要 sha256sum -c 通過, 且收據記的 manifest 雜湊要對得上
+mbad=0
+for mf in $M/*/manifest.txt; do
+  (cd $M && sha256sum --quiet --strict -c "${mf#$M/}" > /dev/null 2>&1) || { echo "evidence FAIL: ${mf#$M/} does not verify"; mbad=1; }
+  grep -q "manifest-sha256:$(sha256sum $mf | cut -d' ' -f1)" $M/receipt.txt || { echo "evidence FAIL: receipt hash for ${mf#$M/}"; mbad=1; }
+done
+[ "$mbad" -eq 0 ] && echo "evidence: all manifests verify" >> $M/receipt.txt || { echo "evidence FAIL" >> $M/receipt.txt; surv=1; }
+ln -sfn "$GEN" build/formal_mut/.latest.$$ && mv -Tf build/formal_mut/.latest.$$ build/formal_mut/latest   # 跑完才發佈
 if [ "$nt" -eq 0 ]; then echo "=== formal mutation: NOT_RUN (no mutant matched ONLY=${ONLY:-})"; echo "result NOT_RUN" >> $M/receipt.txt; exit 2; fi
 scope=FULL; [ -n "${ONLY:-}" ] && scope="PARTIAL (ONLY=$ONLY)"
 echo "result $scope killed $nk / $nt, UNKNOWN $nu, baselines $nb, exit $([ "$surv" -eq 0 ] && echo 0 || echo 1)" >> $M/receipt.txt
