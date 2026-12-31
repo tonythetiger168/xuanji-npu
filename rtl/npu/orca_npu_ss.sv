@@ -43,6 +43,7 @@ module orca_npu_ss
 )(
   input  logic clk, rst_n,
   input  logic test_en,
+  input  logic xcmd_en,                 // v6.3.18: 1 = op 7 為 XCMD; 0 (APB 重置值) = op 7 為舊的保留命令 (當 NOP, 不讀描述子)
   // 命令
   input  logic          cmd_valid,
   output logic          cmd_ready,
@@ -109,15 +110,17 @@ module orca_npu_ss
   xst_t x_st;
   logic [511:0] xd;
   logic         x_rd_gnt;
-  wire  h_x    = head.op == NPU_OP_XCMD;
+  logic x_en;                           // xcmd_en 只在 x_st = X_IDLE 時取樣 (讀描述子中途改設定不影響這個命令)
+  wire  h_x    = head.op == NPU_OP_XCMD && x_en;
   wire  x_rdy  = h_x && x_st == X_RDY;
-  wire [7:0]  x_op = xd[7:0];
+  wire [3:0]  x_op = xd[3:0];
+  wire        x_ver = xd[7:4] == NPU_XD_VER;   // 描述子版本不符 → NOP
   wire [15:0] x_k  = xd[31:16];
   // 卷積 (xd[15] = cv): w8 = xb; w9[19:0] = rp; w10[23:0] = cp; w11: [3:0] Kh [7:4] Kw [9:8] S [25:10] ntx; Kh / Kw 須 1..7、S 須 1 / 2
   wire [3:0]  x_kh = xd[352 +: 4], x_kw = xd[356 +: 4];
   wire [1:0]  x_s  = xd[360 +: 2];
   wire  x_cv_ok = x_kh != '0 && x_kh <= 4'd7 && x_kw != '0 && x_kw <= 4'd7 && (x_s == 2'd1 || x_s == 2'd2);
-  wire  x_gemm = x_op == NPU_XOP_GEMM && x_k != '0 && (!xd[15] || x_cv_ok);
+  wire  x_gemm = x_ver && x_op == NPU_XOP_GEMM && x_k != '0 && (!xd[15] || x_cv_ok);
   // XDMA: w0 [8] st [10:9] fmt [11] tr; w1 = L2; w2 = 外部; w3 = {n1, n0}; w4 = es1; w5[15:0] = n2; w6 = es2; w7 / w8 = ls1 / ls2
   //   總 line 數 n0·n1·n2 (各 0 視為 1) 須 <= 65535; 轉置另需 fmt = 0、n2 = 1、n1 為 N 的倍數; 不合法 → NOP
   wire [15:0] x_n0 = (xd[96 +: 16] == '0) ? 16'd1 : xd[96 +: 16];
@@ -125,10 +128,10 @@ module orca_npu_ss
   wire [15:0] x_n2 = (xd[160 +: 16] == '0) ? 16'd1 : xd[160 +: 16];
   wire [47:0] x_nt = 48'(32'(x_n0) * 32'(x_n1)) * 48'(x_n2);
   wire  x_tr   = xd[11];
-  wire  x_dma  = x_op == NPU_XOP_DMA && x_nt <= 48'd65535 &&
+  wire  x_dma  = x_ver && x_op == NPU_XOP_DMA && x_nt <= 48'd65535 &&
                  (!x_tr || (xd[10:9] == 2'd0 && x_n2 == 16'd1 && (x_n1 % 16'(N)) == '0));
   // K = 0 的 GEMM 不送 npu_core (CU 要求 K >= 1), 與 NOP 相同只回報完成 (C 不變); XCMD 在描述子讀到後決定
-  wire h_nop  = head.op == NPU_OP_NOP || (x_rdy && !x_gemm && !x_dma) ||
+  wire h_nop  = head.op == NPU_OP_NOP || (head.op == NPU_OP_XCMD && !x_en) || (x_rdy && !x_gemm && !x_dma) ||
                ((head.op == NPU_OP_GEMM || head.op == NPU_OP_VEC) && head.k == '0);
   wire g_core = go && (head.op == NPU_OP_GEMM || (x_rdy && x_gemm)) && !h_nop;
   wire g_dma  = go && (head.op == NPU_OP_DMA_LD || head.op == NPU_OP_DMA_ST || (x_rdy && x_dma));
@@ -142,8 +145,9 @@ module orca_npu_ss
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      x_st <= X_IDLE; xd <= '0;
+      x_st <= X_IDLE; xd <= '0; x_en <= 1'b0;
     end else begin
+      if (x_st == X_IDLE) x_en <= xcmd_en;
       unique case (x_st)
         X_IDLE: if (go && h_x) x_st <= X_RD;
         X_RD:   if (x_rd_gnt) begin xd <= h_rd_data; x_st <= X_RDY; end   // 描述子只在 grant 拍載入

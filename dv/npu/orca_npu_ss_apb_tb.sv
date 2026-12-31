@@ -120,7 +120,7 @@ module orca_npu_ss_apb_tb;
       bit def;
       a = (i % 4 == 0) ? 12'($urandom) : 12'($urandom_range(44) * 4 + $urandom_range(3));
       if (a[11:2] == 10'h01D || a[11:2] == 10'h024) a = 12'h014;  // 不推命令 / 不清計數
-      def = (a[11:2] < 10'h010) || a[11:2] inside {10'h010, 10'h018, 10'h019, 10'h01A, 10'h01B,
+      def = (a[11:2] < 10'h010) || a[11:2] inside {10'h010, 10'h011, 10'h018, 10'h019, 10'h01A, 10'h01B,
                             10'h01C, 10'h01D, 10'h020, 10'h021, 10'h024, 10'h025, 10'h026, 10'h027, 10'h028};
       apb($urandom_range(1), a, $urandom, r, e);
       if (e === def) begin n_err++; $display("ERROR: random access %h slverr=%0d", a, e); end

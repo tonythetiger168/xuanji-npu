@@ -51,12 +51,13 @@ module npu_ss_regs
   input  logic          ss_busy,
   input  logic          vec_err,               // 一拍: VEC 命令遇到非法指令 (orca_npu_ss)
   output logic          perf_wr,               // 清除效能計數 (orca_npu_ss 的 perf_wdata_* 由上層接 0)
+  output logic          xcmd_en,               // XCMD_CTL.EN (v6.3.18): 1 = op 7 為 XCMD 描述子命令; 重置 0 = 舊的保留命令 (NOP)
   input  logic [47:0]   perf_busy, perf_steps
 );
   // ---------------- 位址 (docs/apb.md) ----------------
   // word 位址 (paddr[11:2]); 表頭 0x000..0x00F (位元組 0x000..0x03C)
   localparam logic [9:0] A_ID = 10'h000, A_CFG0 = 10'h001, A_CFG1 = 10'h002, A_IRQ_ST = 10'h004, A_IRQ_EN = 10'h005,
-                         A_STATUS = 10'h010,
+                         A_STATUS = 10'h010, A_XCTL = 10'h011,
                          A_CMD_CTL = 10'h018, A_CMD_EXT = 10'h019, A_CMD_A = 10'h01A, A_CMD_B = 10'h01B,
                          A_CMD_C = 10'h01C, A_CMD_PUSH = 10'h01D, A_CPL_POP = 10'h020, A_CPL_PEEK = 10'h021,
                          A_PERF_CTRL = 10'h024, A_PB_LO = 10'h025, A_PB_HI = 10'h026, A_PS_LO = 10'h027,
@@ -71,7 +72,7 @@ module npu_ss_regs
   // 位址有定義 (以集合比較寫: 原本的 unique case 經 sv2v 轉成 (* full_case, parallel_case *) 後,
   // Yosys 的形式模型對已列出的位址給出 hit = 0, 與模擬不一致)
   wire       hdr = (wa[9:4] == 6'd0);                       // 表頭 (含保留字: 讀 0、寫入忽略、不報錯)
-  wire       hit = hdr || wa inside {A_STATUS, A_CMD_CTL, A_CMD_EXT, A_CMD_A, A_CMD_B,
+  wire       hit = hdr || wa inside {A_STATUS, A_XCTL, A_CMD_CTL, A_CMD_EXT, A_CMD_A, A_CMD_B,
                               A_CMD_C, A_CMD_PUSH, A_CPL_POP, A_CPL_PEEK, A_PERF_CTRL, A_PB_LO, A_PB_HI, A_PS_LO, A_PS_HI};
   assign pready  = 1'b1;
   assign pslverr = acc && !hit;
@@ -92,6 +93,7 @@ module npu_ss_regs
   // ---------------- 命令暫存區 ----------------
   logic [31:0] r_ctl, r_ext;
   logic [25:0] r_a, r_b, r_c;
+  logic        r_xen;                                      // XCMD_CTL[0] EN (v6.3.18)
   logic [3:0]  r_ien;                                      // IRQ_ENABLE 的 [31] / [2] / [1] / [0] (BUS_ERR / VEC_ERR / CMD_OVF / CPL)
   // 低功耗: 暫存區 / 中斷致能只在 APB 寫入拍收到時脈 (ICG); 資料致能仍為 wr, test_en 強制開時脈時功能不變
   // (reset 期間 ICG 也打開: 模擬開始時 rst_n 已為低、沒有 negedge 時, 閘控的 flop 仍在時脈沿上 reset)
@@ -102,7 +104,7 @@ module npu_ss_regs
   clock_gate u_icg_w (.clk(clk), .en(wr || ret_restore || !rst_n), .test_en(test_en), .clk_out(gclk_w));
   always_ff @(posedge gclk_w or negedge rst_n)
     if (!rst_n) begin
-      r_ctl <= '0; r_ext <= '0; r_a <= '0; r_b <= '0; r_c <= '0; r_ien <= '0;
+      r_ctl <= '0; r_ext <= '0; r_a <= '0; r_b <= '0; r_c <= '0; r_ien <= '0; r_xen <= 1'b0;
     end else begin
       if (ret_restore) r_ien <= ien_ret;
       if (wr) begin
@@ -112,6 +114,7 @@ module npu_ss_regs
       if (wa == A_CMD_B)   r_b   <= 26'(merge({6'd0, r_b}, pwdata, bm));
       if (wa == A_CMD_C)   r_c   <= 26'(merge({6'd0, r_c}, pwdata, bm));
       if (wa == A_IRQ_EN)  r_ien <= ien_pack(merge(ien_unpack(r_ien), pwdata, bm));
+      if (wa == A_XCTL && pstrb[0]) r_xen <= pwdata[0];
       end
     end
   npu_tile_cmd_t stg;
@@ -162,6 +165,7 @@ module npu_ss_regs
     end
   wire [3:0] ist = {berr, verr, ovf, cpl_valid};
   assign irq = |(ist & r_ien);
+  assign xcmd_en = r_xen;
 
   // ---------------- 效能計數 ----------------
   assign perf_wr          = wr && wa == A_PERF_CTRL && pstrb[0] && pwdata[0];
@@ -181,6 +185,7 @@ module npu_ss_regs
         A_ID:       prdata = ID_VAL;
         A_CFG0:     prdata = {8'($clog2(DEPTH)), 8'(NB), 8'(NCU), 8'(N)};
         A_CFG1:     prdata = {8'(CQ), 8'(TILE_ID), 8'(OUT), 8'(QD)};
+        A_XCTL:     prdata = {31'd0, r_xen};
         A_STATUS:   prdata = {20'd0, 4'(CQ - int'(q_n)), 4'd0, !cmd_valid, q_full, cpl_valid, ss_busy || cmd_valid};
         A_IRQ_ST:   prdata = ien_unpack(ist);
         A_IRQ_EN:   prdata = ien_unpack(r_ien);
@@ -219,13 +224,13 @@ module npu_ss_regs
   end
   wire       f_acc = psel && penable, f_wr = f_acc && pwrite, f_rd = f_acc && !pwrite;
   wire [9:0] f_wa  = paddr[11:2];
-  wire       f_def = (f_wa < 10'h010) || f_wa inside {10'h010, 10'h018, 10'h019, 10'h01A,
+  wire       f_def = (f_wa < 10'h010) || f_wa inside {10'h010, 10'h011, 10'h018, 10'h019, 10'h01A,
                                    10'h01B, 10'h01C, 10'h01D, 10'h020, 10'h021, 10'h024, 10'h025, 10'h026, 10'h027, 10'h028};
   wire [31:0] f_ienw = {f_ien[3], 28'd0, f_ien[2:0]};
   wire [31:0] f_bm = {{8{pstrb[3]}}, {8{pstrb[2]}}, {8{pstrb[1]}}, {8{pstrb[0]}}};
   logic [31:0] f_ctl, f_ext, f_a, f_b, f_c;
   logic [3:0]  f_ien, f_ien_sh;                            // f_ien_sh: retention 影子 (常開域, por_n)
-  logic        f_ovf, f_berr, f_verr;
+  logic        f_ovf, f_berr, f_verr, f_xen;
   always @(posedge clk_aon or negedge por_n)
     if (!por_n) f_ien_sh <= '0;
     else if (ret_save) f_ien_sh <= f_ien;
@@ -246,10 +251,11 @@ module npu_ss_regs
   end
   always @(posedge clk or negedge rst_n)
     if (!rst_n) begin
-      f_ctl <= '0; f_ext <= '0; f_a <= '0; f_b <= '0; f_c <= '0; f_ien <= '0; f_ovf <= 1'b0; f_berr <= 1'b0; f_verr <= 1'b0;
+      f_ctl <= '0; f_ext <= '0; f_a <= '0; f_b <= '0; f_c <= '0; f_ien <= '0; f_ovf <= 1'b0; f_berr <= 1'b0; f_verr <= 1'b0; f_xen <= 1'b0;
       f_cnt <= '0; f_acc_n <= '0; f_out_n <= '0; f_have <= 1'b0;
     end else begin
       if (f_wr && f_wa == 10'h018) f_ctl <= ((f_ctl & ~f_bm) | (pwdata & f_bm)) & 32'hFFFF_FF3F;
+      if (f_wr && f_wa == 10'h011 && pstrb[0]) f_xen <= pwdata[0];
       if (f_wr && f_wa == 10'h019) f_ext <= (f_ext & ~f_bm) | (pwdata & f_bm);
       if (f_wr && f_wa == 10'h01A) f_a <= ((f_a & ~f_bm) | (pwdata & f_bm)) & 32'h03FF_FFFF;
       if (f_wr && f_wa == 10'h01B) f_b <= ((f_b & ~f_bm) | (pwdata & f_bm)) & 32'h03FF_FFFF;
@@ -278,6 +284,8 @@ module npu_ss_regs
     assert (irq == |({f_berr, f_verr, f_ovf, cpl_valid} & f_ien));
     assert (perf_wr == (f_wr && f_wa == 10'h024 && pstrb[0] && pwdata[0]));
     if (f_rd && f_wa == 10'h018) begin assert (prdata == f_ctl); end
+    if (f_rd && f_wa == 10'h011) begin assert (prdata == {31'd0, f_xen}); end
+    assert (xcmd_en == f_xen);
     if (f_rd && f_wa == 10'h005) begin assert (prdata == f_ienw); end
     if (f_rd && f_wa == 10'h004) begin assert (prdata == {f_berr, 28'd0, f_verr, f_ovf, cpl_valid}); end
     if (f_rd && f_wa == 10'h000) begin assert (prdata == 32'h584E_0200); end

@@ -23,6 +23,7 @@ module npu_llm_e2e_tb #(parameter int N = 8, parameter int NCU = 4, parameter in
   logic [31:0] m_rd_addr, m_wr_addr;
   logic [511:0] m_rd_rdata = '0, m_wr_data;
   logic perf_wr = 1'b0;
+  logic xcmd_en = 1'b0;                 // op 7 不用 (LLM e2e 測試)
   logic [47:0] perf_wdata_busy = '0, perf_wdata_steps = '0, perf_busy, perf_steps;
   always #5 clk = ~clk;
 
