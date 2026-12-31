@@ -5,12 +5,22 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
-M=build/formal_mut; rm -rf $M; mkdir -p $M
-nk=0; nt=0; surv=0
+# 每次執行一個新的目錄 (mktemp 獨佔建立, 並行執行不會共用; 不刪前一次的證據); 跑完才把 latest 原子地指過來
+if [ -z "${SELFTEST:-}" ]; then
+mkdir -p build/formal_mut
+M=$(mktemp -d "build/formal_mut/$(date -u +%Y%m%dT%H%M%SZ)-$(git rev-parse HEAD 2>/dev/null || echo nogit)$(git diff --quiet 2>/dev/null || echo -dirty).XXXXXX") || exit 2
+GEN=$(basename $M)
+fi
+[ -z "${SELFTEST:-}" ] && { echo "generation $GEN"; echo "commit $(git rev-parse HEAD 2>/dev/null)"; echo "argv $0 $*"; echo "ONLY=${ONLY:-} BMC_DEPTH=${BMC_DEPTH:-}";
+  for t in sby sv2v yosys-abc yowasp-yosys z3; do echo "tool $t $(command -v $t) $(sha256sum $(command -v $t) 2>/dev/null | cut -d' ' -f1)"; done
+  echo "depth policy: BMC depth npu_dma / npu_ss_dma ${BMC_DEPTH:-8} (ind_nohold 10), other blocks ${BMC_OTHER:-10}, prove-error fallback ${BMC_PLAIN:-12};"
+  echo "  depth 16 / 30 configurations of earlier runs: baseline NOT_RUN (timed out at 30 min), nothing here is claimed at those depths"; } > $M/receipt.txt
+nk=0; nt=0; surv=0; nu=0
+declare -A BASE                          # 實際用到的 BMC 設定 (區塊|define|深度|extra): 最後逐一跑無 mutant 的基準
 mut() {   # block rtl name old new
   local b=$1 f=$2 n=$1.$3                 # 名稱加區塊前綴 (不同區塊可用同名 mutant, 工作目錄不互相覆蓋)
   [ -n "${ONLY:-}" ] && [ "$b" != "$ONLY" ] && return   # ONLY=<區塊>: 只跑該區塊的 mutant
-  python3 - "$4" "$5" "$M/$n.sv" "$f" <<'PY' || { echo "$n: pattern not found"; surv=1; return; }
+  python3 - "$4" "$5" "$M/$n.sv" "$f" <<'PY' || { nt=$((nt + 1)); mkdir -p $M/$n; record "$n" PATTERN_NOT_FOUND "mutation pattern not in RTL"; return; }
 import sys
 o, nw, out, f = sys.argv[1:5]
 s = open(f).read()
@@ -24,32 +34,111 @@ PY
   [ "$b" = npu_ss_regs ] && extra="$extra rtl/common/ret_shadow.sv"   # retention 影子
   sv2v -DFORMAL -DFORMAL_TOP_$b -E Assert -Irtl/common rtl/common/npu_pkg.sv $extra $M/$n.sv > $M/$n/$b.v
   cp formal/$b/$b.sby $M/$n/
-  (cd $M/$n && timeout 1800 sby -f $b.sby prove > sby.log 2>&1)
-  # 只有證明真的失敗 (FAIL: 反例 / UNKNOWN: 歸納找到反例) 才算抓到; 逾時或工具錯誤不算
-  if grep -qE "DONE \((FAIL|UNKNOWN)" $M/$n/sby.log && [[ "$b" =~ ^(npu_l2_xbar|npu_ss_dma|npu_dma|npu_rr_lock|npu_dma_mc)$ ]]; then
-    # npu_l2_xbar / npu_ss_dma 的歸納需要引用內部狀態的輔助不變式: 另以 BMC (深度 30, 拿掉輔助不變式) 確認
-    # mutant 違反的是埠層級的性質 (真的反例), 而不只是輔助不變式
-    sv2v -DFORMAL -DFORMAL_TOP_$b -DFORMAL_NO_HELPER -E Assert -Irtl/common rtl/common/npu_pkg.sv $extra $M/$n.sv > $M/$n/$b.v
-    sed 's/^prove: mode prove/prove: mode bmc/; s/^prove: depth [0-9]*/prove: depth 30/' formal/$b/$b.sby > $M/$n/$b.sby
-    [[ "$b" =~ ^(npu_l2_xbar|npu_ss_dma|npu_dma|npu_dma_mc)$ ]] && sed -i "s/^smtbmc z3/abc bmc3/" $M/$n/$b.sby   # 陣列 / 寬計數器: z3 BMC 30 拍太慢, 改用 ABC bmc3
-    # npu_ss_dma (32 bit 位址、16 bit 計數器) 無輔助不變式時 BMC 每拍成本急增 (第 10 拍約 20 分鐘): 只做 8 拍 —
-    # 每個 DMA mutant 在 cols = 1、n 小的命令下幾拍內就違反埠層級的位址 / 資料性質
-    [[ "$b" =~ ^(npu_ss_dma|npu_dma)$ ]] && sed -i "s/^prove: depth 30/prove: depth ${BMC_DEPTH:-8}/" $M/$n/$b.sby
-    (cd $M/$n && timeout 1800 sby -f $b.sby prove > bmc.log 2>&1)
-    # ABC 回報 FAIL (反例) 時 sby 可能無法產生波形而報 ERROR, 以 engine 的結果為準
-    if grep -qE "DONE \(FAIL|returned FAIL" $M/$n/bmc.log; then nk=$((nk + 1)); echo "$n: killed (BMC counterexample, port-level property)"
-    else echo "$n: SURVIVED (only the helper invariants fail)"; surv=1; fi
-  elif grep -qE "DONE \((FAIL|UNKNOWN)" $M/$n/sby.log; then
-    nk=$((nk + 1)); echo "$n: killed ($(grep -oE 'DONE \([A-Z]+' $M/$n/sby.log | tail -1))"
-  elif grep -q "DONE (PASS" $M/$n/sby.log; then echo "$n: SURVIVED"; surv=1
+  (cd $M/$n && echo "sby argv: sby -f $b.sby prove (sv2v -DFORMAL -DFORMAL_TOP_$b -E Assert rtl/common/npu_pkg.sv $extra $n.sv)" > argv.txt; timeout 1800 sby -f $b.sby prove > sby.log 2>&1; echo "sby rc $?" >> argv.txt)
+  # 嚴格分類 (每個 mutant 一個結果, 寫進 $M/receipt.txt, 含原始 log 的 sha256):
+  #   killed      = prove 的 basecase 反例 (DONE FAIL), 或 BMC 找到埠層級 / 原設定的反例
+  #   UNKNOWN     = 只有歸納失敗、BMC 在深度內沒有反例 → 不算 kill (non-pass)
+  #   SURVIVED    = prove 通過
+  #   INCONCLUSIVE= 逾時 / 工具錯誤 (non-pass)
+  local st why log=$M/$n/sby.log
+  if grep -qE "DONE \(FAIL" $log && ! [[ "$b" =~ ^(npu_l2_xbar|npu_ss_dma|npu_dma|npu_rr_lock|npu_dma_mc)$ ]]; then
+    local tr; tr=$(ls $M/$n/${b}_prove/engine_*/trace*.vcd 2>/dev/null | head -1)
+    if [ -n "$tr" ] && [ -s "$tr" ]; then st=killed; why="prove basecase counterexample (${tr#$M/})"
+    else st=INCONCLUSIVE; why="prove FAIL but no counterexample trace file"; fi
+  elif grep -qE "DONE \((FAIL|UNKNOWN)" $log; then
+    # 歸納失敗 (或含輔助不變式的區塊): 以 BMC 確認真的反例。輔助不變式引用內部狀態的區塊拿掉輔助不變式, 只看埠層級性質
+    local def=""; [[ "$b" =~ ^(npu_l2_xbar|npu_ss_dma|npu_dma|npu_rr_lock|npu_dma_mc)$ ]] && def="-DFORMAL_NO_HELPER"
+    sv2v -DFORMAL -DFORMAL_TOP_$b $def -E Assert -Irtl/common rtl/common/npu_pkg.sv $extra $M/$n.sv > $M/$n/bmc_$b.v
+    local d=${BMC_OTHER:-10}; [[ "$b" =~ ^(npu_ss_dma|npu_dma)$ ]] && d=${BMC_DEPTH:-8}
+    BASE["$b|$def|$d|$extra|$f"]=1
+    abc_bmc $M/$n $b $d; st=$BMC_ST; why=$BMC_WHY
+    [ "$st" = nocex ] && { st=UNKNOWN; why="induction only; BMC depth $d found no counterexample"; }
+  elif grep -q "DONE (PASS" $log; then st=SURVIVED; why="prove PASS"
   else
-    # 歸納逾時: 以 ABC bmc3 (深度 30) 找反例 (未植入錯誤的設計在同一設定下必須通過, run_formal.sh 的 prove 已保證)
-    sed 's/^prove: mode prove/prove: mode bmc/; s/^prove: depth [0-9]*/prove: depth 30/; s/^smtbmc z3/abc bmc3/' formal/$b/$b.sby > $M/$n/bmc.sby
-    (cd $M/$n && timeout 1800 sby -f bmc.sby prove > bmc3.log 2>&1)
-    if grep -q "was asserted in frame" $M/$n/bmc3.log; then nk=$((nk + 1)); echo "$n: killed (ABC bmc3 counterexample, $(grep -oE 'frame [0-9]+' $M/$n/bmc3.log | head -1))"
-    else echo "$n: INCONCLUSIVE (timeout / tool error)"; surv=1; fi
+    BASE["$b||${BMC_PLAIN:-12}|$extra|$f"]=1
+    abc_bmc_plain $M/$n $b ${BMC_PLAIN:-12}; st=$BMC_ST; why="prove timeout/error; $BMC_WHY"
+    [ "$st" = nocex ] && st=INCONCLUSIVE
+  fi
+  record "$n" "$st" "$why"
+}
+# BMC: 用 sby 產生 AIGER 模型後直接跑 yosys-abc bmc3 (yowasp sby 的 abc 引擎在讀見證對照表時會當掉, 不用它的結果)
+abc_run() {   # dir depth -> BMC_ST (killed / nocex / INCONCLUSIVE), BMC_WHY
+  local dir=$1 d=$2 aig
+  aig=$(ls $dir/*_bmc/model/design_aiger.aig 2>/dev/null | head -1)
+  if [ -n "$aig" ] && [ ! -s "$aig" ] && [ -f "${aig%.aig}.ys" ]; then
+    # AIGER 後端拒絕 x / z 常數 ('Design contains x or z bits'): 換成自由輸入 (setundef -anyseq, 過度近似; 基準檢查確認不會因此出現假反例)
+    local md; md=$(dirname "$aig")
+    sed 's/^write_aiger/setundef -anyseq\nwrite_aiger/; s/design_aiger\./design_aigfix./g' "${aig%.aig}.ys" > $md/fix.ys
+    (cd $md && timeout 1800 yowasp-yosys -q fix.ys > fix.log 2>&1; echo "yosys(fix x/z -> anyseq) rc $?" >> ../../argv.txt)
+    aig=$md/design_aigfix.aig
+  fi
+  if [ -z "$aig" ] || [ ! -s "$aig" ]; then BMC_ST=INCONCLUSIVE; BMC_WHY="no AIGER model (sby error, see bmc.log)"; return; fi
+  rm -f $dir/cex.aiw
+  echo "abc argv: yosys-abc -c 'read_aiger $aig; fold; strash; bmc3 -F $d -v; write_cex -a -t $dir/cex.aiw'" >> $dir/argv.txt
+  timeout 1800 yosys-abc -c "read_aiger $aig; fold; strash; bmc3 -F $d -v; write_cex -a -t $dir/cex.aiw" > $dir/abc.log 2>&1
+  local rc=$?; echo "abc rc $rc" >> $dir/argv.txt
+  classify_abc $dir/abc.log $rc $d
+  if [ "$BMC_ST" = killed ]; then   # 反例必須能在另一個 ABC 行程裡, 對同一個 AIGER 模型讀回並重放成功
+    timeout 600 yosys-abc -c "read_aiger $aig; fold; strash; read_cex $dir/cex.aiw" > $dir/replay.log 2>&1; local rr=$?
+    echo "abc replay argv: yosys-abc -c 'read_aiger $aig; fold; strash; read_cex $dir/cex.aiw' rc $rr" >> $dir/argv.txt
+    if [ ! -s $dir/cex.aiw ] || [ $rr -ne 0 ] || ! grep -q "Counter-example verification succeeded" $dir/replay.log; then
+      BMC_ST=INCONCLUSIVE; BMC_WHY="BMC reported a counterexample but witness cex.aiw missing or replay failed (replay.log)"
+    else BMC_WHY="$BMC_WHY, replayed"; fi
   fi
 }
+# ABC 結果分類 (也供離線自我測試): 反例 / 跑滿 d 拍且 rc = 0 才算沒有反例 / 其餘 (工具錯誤、逾時、提早結束) 都不算
+classify_abc() {   # log rc depth -> BMC_ST, BMC_WHY
+  local log=$1 rc=$2 d=$3
+  if [ "$rc" -eq 0 ] && grep -qE "Output [0-9]+ of miter .* was asserted in frame [0-9]+" $log; then
+    BMC_ST=killed; BMC_WHY="BMC counterexample ($(grep -oE 'frame [0-9]+' $log | head -1), witness cex.aiw)"
+  elif [ "$rc" -eq 0 ] && grep -qE "^No output asserted in $d frames\." $log; then
+    BMC_ST=nocex; BMC_WHY="no counterexample in all $d frames"
+  elif [ "$rc" -eq 0 ] && grep -qE "^Explored all reachable states after completing [0-9]+ frames\." $log && ! grep -q "was asserted" $log; then
+    BMC_ST=nocex; BMC_WHY="all reachable states explored ($(grep -oE 'completing [0-9]+ frames' $log | head -1)), no counterexample"
+  else BMC_ST=INCONCLUSIVE; BMC_WHY="abc rc=$rc, no counterexample and depth $d not completed (abc.log)"; fi
+}
+abc_bmc() {   # dir block depth: 用 bmc_<block>.v (可能拿掉輔助不變式)
+  local dir=$1 b=$2 d=$3
+  sed 's/^prove: mode prove/prove: mode bmc/; s/^prove: depth [0-9]*/prove: depth 1/; s/^smtbmc z3/abc bmc3/' formal/$b/$b.sby \
+    | sed "s/^$b.v\$/bmc_$b.v/; s/^read_verilog -sv -formal $b.v/read_verilog -sv -formal bmc_$b.v/" > $dir/bmc.sby
+  (cd $dir && rm -rf bmc_bmc bmc_prove && timeout 1800 sby -f bmc.sby prove > bmc.log 2>&1; echo "sby(bmc model) rc $?" >> argv.txt; mv -T bmc_prove bmc_bmc 2>/dev/null)
+  abc_run $dir $d
+}
+abc_bmc_plain() { local dir=$1 b=$2; cp $dir/$b.v $dir/bmc_$b.v; abc_bmc $dir $b $3; }
+# manifest: 相對路徑 + 完整 sha256, 先寫到目錄外的暫存檔再搬進來 (不含 manifest 自己); 排除暫存檔
+mkman() {   # rel-dir [extra rel files...] -> <rel-dir>/manifest.txt, 印出其 sha256
+  local d=$1; shift; local t; t=$(mktemp "$M/.man.XXXXXX")
+  ( cd $M && { for f in "$@"; do [ -f "$f" ] && sha256sum "$f"; done
+               find "$d" -type f ! -name manifest.txt ! -name '*.tmp' ! -name '.man.*' ! -path '*/src/*' -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum; } ) > $t
+  mv -f $t $M/$d/manifest.txt; sha256sum $M/$d/manifest.txt | cut -d' ' -f1
+}
+record() {   # name status reason: 每個 mutant 的檔案清單 + 完整 sha256 寫進 <name>/manifest.txt, 收據記 manifest 的 sha256
+  local h; h=$(mkman "$1" "$1.sv")
+  printf '%-34s %-17s %s  manifest-sha256:%s\n' "$1" "$2" "$3" "$h" >> $M/receipt.txt
+  echo "$1: $2 ($3)"
+  case $2 in killed) nk=$((nk + 1)) ;; UNKNOWN) nu=$((nu + 1)); surv=1 ;; *) surv=1 ;; esac
+}
+# 離線自我測試 (SELFTEST=1, 函式定義之後才執行): ABC 結果分類的負向 / 正向樣本, 不跑任何工具
+if [ -n "${SELFTEST:-}" ]; then
+  T=$(mktemp -d /tmp/fmut_selftest.XXXXXX); bad=0   # 只用獨立的暫存目錄, 不碰 build/formal_mut
+  chk() { printf '%s\n' "$1" > $T/l; classify_abc $T/l $2 $3; [ "$BMC_ST" = "$4" ] && echo "selftest ok: $5" || { echo "selftest FAIL: $5 -> $BMC_ST"; bad=1; }; }
+  chk "Output 0 of miter \"x\" was asserted in frame 3. Time = 0.1 sec" 0 8 killed "counterexample"
+  chk "No output asserted in 8 frames. Resource limit reached (conf limit 0). Time = 30 sec" 0 8 nocex "full depth, no counterexample"
+  chk "No output asserted in 5 frames. Time = 30 sec" 0 8 INCONCLUSIVE "stopped early (5 of 8 frames)"
+  chk "No output asserted in 8 frames." 124 8 INCONCLUSIVE "timeout rc"
+  chk "Cannot open input file" 0 8 INCONCLUSIVE "tool error"
+  chk "" 1 8 INCONCLUSIVE "empty log"
+  chk "Explored all reachable states after completing 2 frames.  Time = 70 sec" 0 12 nocex "state space exhausted before depth"
+  chk "Explored all reachable states after completing 2 frames." 124 12 INCONCLUSIVE "exhausted but rc != 0"
+  # manifest: 正向 (剛寫好要驗得過、不含自己), 負向 (改內容 / 刪檔都要驗不過)
+  M=$T; mkdir -p $T/m/sub; echo a > $T/m/x.log; echo b > $T/m/sub/cex.aiw; mkman m > /dev/null
+  vm() { (cd $T && sha256sum --quiet --strict -c m/manifest.txt > /dev/null 2>&1); }
+  vm && echo "selftest ok: fresh manifest verifies" || { echo "selftest FAIL: fresh manifest"; bad=1; }
+  grep -q "manifest.txt" $T/m/manifest.txt && { echo "selftest FAIL: manifest lists itself"; bad=1; } || echo "selftest ok: manifest excludes itself"
+  echo c > $T/m/x.log; vm && { echo "selftest FAIL: modified file not detected"; bad=1; } || echo "selftest ok: modified file detected"
+  echo a > $T/m/x.log; rm $T/m/sub/cex.aiw; vm && { echo "selftest FAIL: missing file not detected"; bad=1; } || echo "selftest ok: missing file detected"
+  rm -rf "$T"; exit $bad
+fi
 D=rtl/npu/npu_ss_dma.sv
 mut npu_ss_dma $D done_early  "assign done      = act && (wr == n);" "assign done      = act && (iss == n);"
 mut npu_ss_dma $D outst_over  "wire can_iss = act && (iss != n) && (outst != (OW+1)'(OUT));" "wire can_iss = act && (iss != n);"
@@ -71,23 +160,23 @@ mut npu_dma $E u4_sext      "(f == 2'd2) ? {4'd0, x} :" "(f == 2'd2) ? {{4{x[3]}
 mut npu_dma $E mx_nosign    "(x[3] ? 8'(-m) : m);" "(m);"
 mut npu_dma $E nib_order    "wire [DW/2-1:0] f_sel = half ? f_head[DW-1:DW/2] : f_head[DW/2-1:0];" "wire [DW/2-1:0] f_sel = half ? f_head[DW/2-1:0] : f_head[DW-1:DW/2];"
 mut npu_dma $E pop_first    "wire pop    = w_fire && (!dec || half);" "wire pop    = w_fire;"
-mut npu_dma $E half_addr    "assign h_wr_line = dec ? (l2 + 26'({wr, half})) : (l2 + 26'(wr));" "assign h_wr_line = dec ? (l2 + 26'(wr) + 26'(half)) : (l2 + 26'(wr));"
+mut npu_dma $E half_addr    ": dec ? (l2 + 26'({wr, half})) : (l2 + 26'(wr));" ": dec ? (l2 + 26'(wr) + 26'(half)) : (l2 + 26'(wr));"
 mut npu_dma $E dec_st       "dec <= !cmd_st && (cmd_fmt != 2'd0);" "dec <= (cmd_fmt != 2'd0);"
 mut npu_dma $E half_noflip  "if (dec && w_fire) half <= ~half;" "if (dec && pop) half <= ~half;"
 # 間接 gather / scatter (v6.3.13)。ind_nl 只造成停住 (位址表最後一個 line 沒讀, 安全性質不違反), 由 subsystem mutation 的 watchdog 抓
 mut npu_dma $E ind_skip_val   "wire        e_skip = ind && (e_val == 32'hFFFF_FFFF);" "wire        e_skip = ind && (e_val == 32'hFFFF_FFFE);"
 mut npu_dma $E ind_skip_nowait "wire ld_skip = can_iss && !st && e_skip && (pend_rd == '0);" "wire ld_skip = can_iss && !st && e_skip;"
-mut npu_dma $E ind_addr_col   "wire [31:0] e_addr = ind ? (ext + e_val + 32'(col)) : (erow + 32'(col));" "wire [31:0] e_addr = ind ? (ext + e_val) : (erow + 32'(col));"
-mut npu_dma $E ind_list_line  "assign h_rd_line = sel_l ? (list + 26'(lf)) : (l2 + 26'(iss));" "assign h_rd_line = sel_l ? (l2 + 26'(lf)) : (l2 + 26'(iss));"
+mut npu_dma $E ind_addr_col   "wire [31:0] e_addr = ind ? (ext + e_val + 32'(col)) :" "wire [31:0] e_addr = ind ? (ext + e_val) :"
+mut npu_dma $E ind_list_line  "assign h_rd_line = sel_l ? (list + 26'(lf)) :" "assign h_rd_line = sel_l ? (l2 + 26'(lf)) :"
 mut npu_dma $E ind_lfree      "wire l_free = ind && e_next && (ent == EW'(EPL - 1));" "wire l_free = ind && e_step && (ent == EW'(EPL - 1));"
 mut npu_dma $E ind_lslot      "lb[lbv[lh] ? lo : lh] <= h_rd_data;" "lb[lh] <= h_rd_data;"
-mut npu_dma $E ind_stskip     "assign m_wr_req  = st_wv && !e_skip;" "assign m_wr_req  = st_wv;"
+mut npu_dma $E ind_stskip     ": (st_wv && !e_skip);" ": (st_wv);"
 mut npu_dma $E ind_skip_data  "ld_skip ? '0 : m_rd_rdata;" "ld_skip ? m_rd_rdata : m_rd_rdata;"
 mut npu_dma $E ind_noev       "&& (st || e_v);" "&& 1'b1;"
 mut npu_dma $E ind_cw0        "wire e_wrap = ind ? (col == ((cols == '0) ? 16'd0 : cols - 1'b1))" "wire e_wrap = ind ? (col == ((cols == '0) ? 16'd1 : cols - 1'b1))"
 mut npu_dma $E ind_lbv_full   "wire l_need  = act && ind && (lf != nl) && (lbv != 2'b11);" "wire l_need  = act && ind && (lf != nl);"
 # 等 grant 時換請求種類: ST 的資料讀取等待中、位址表緩衝空出一項時才出現 (BMC 要 16 拍)
-BMC_DEPTH=16 mut npu_dma $E ind_nohold "wire sel_l   = hp ? hp_l : l_need;" "wire sel_l   = l_need;"
+BMC_DEPTH=10 mut npu_dma $E ind_nohold "wire sel_l   = hp ? hp_l : l_need;" "wire sel_l   = l_need;"
 # npu_rr_lock / npu_dma_mc (v6.3.13 多通道 DMA)
 R=rtl/npu/npu_rr_lock.sv
 mut npu_rr_lock $R nolock      "assign sel     = lock ? own : pick;" "assign sel     = pick;"
@@ -197,8 +286,31 @@ mut orca_npu_ss $T vec_rr      "automatic int s = (int'(last) + 1 + i) % NSRC;" 
 mut orca_npu_ss $T llm_slot    "&& !llm_cv && !l_busy;" "&& !l_busy;"
 mut orca_npu_ss $T llm_id      "if (g_llm) llm_id <= head.id;" "if (l_done) llm_id <= head.id;"
 mut orca_npu_ss $T llm_sel     "sel[3] ? vec_id : llm_id;" "sel[3] ? vec_id : vec_id;"
-mut orca_npu_ss $T llm_rsvd    "head.op > NPU_OP_MOE ||" "head.op > NPU_OP_VEC ||"
+mut orca_npu_ss $T x_en_idle   "  wire  x_en   = (x_st == X_IDLE) ? xcmd_en : x_en_r;" "  wire  x_en   = x_en_r;"   # v6.3.18: 已排隊 op 7 用舊 EN (取代 llm_rsvd: op 7 不再是保留 op)
+mut orca_npu_ss $T x_off_nop   "(head.op == NPU_OP_XCMD && !x_en) ||" "1'b0 ||"
 mut orca_npu_ss $T llm_clr     "else if (load && sel[4]) llm_cv <= 1'b0;" "else if (load) llm_cv <= 1'b0;"
 mut orca_npu_ss $T vec_oc      "if (v_take) vec_id <= head.id;" "if (g_vec) vec_id <= head.id;"
-echo "=== formal mutation: $nk / $nt mutants killed"
+# 基準: 每個實際用過的 BMC 設定 (區塊 × 輔助不變式 × 深度 × 檔案) 在不植入錯誤時必須跑滿深度且沒有反例, 否則該設定下的 BMC kill 不可信
+nb=0
+for key in "${!BASE[@]}"; do
+  IFS='|' read -r b def d extra f <<< "$key"; nb=$((nb + 1))
+  bd=$M/base.$b.${def:+nohelper.}d$d; mkdir -p $bd
+  sv2v -DFORMAL -DFORMAL_TOP_$b $def -E Assert -Irtl/common rtl/common/npu_pkg.sv $extra $f > $bd/bmc_$b.v || { echo "baseline $b: sv2v FAIL"; surv=1; }
+  abc_bmc $bd $b $d
+  if [ "$BMC_ST" = nocex ]; then st=baseline-ok; else st=baseline-FAIL; surv=1; fi
+  echo "baseline $b ${def:-with-helpers} depth $d: $st ($BMC_WHY)"
+  printf '%-34s %-17s %s  manifest-sha256:%s\n' "$(basename $bd)" "$st" "$BMC_WHY" "$(mkman "$(basename $bd)")" >> $M/receipt.txt
+done
+# 證據檢查: 每份 manifest 都要 sha256sum -c 通過, 且收據記的 manifest 雜湊要對得上
+mbad=0
+for mf in $M/*/manifest.txt; do
+  (cd $M && sha256sum --quiet --strict -c "${mf#$M/}" > /dev/null 2>&1) || { echo "evidence FAIL: ${mf#$M/} does not verify"; mbad=1; }
+  grep -q "manifest-sha256:$(sha256sum $mf | cut -d' ' -f1)" $M/receipt.txt || { echo "evidence FAIL: receipt hash for ${mf#$M/}"; mbad=1; }
+done
+[ "$mbad" -eq 0 ] && echo "evidence: all manifests verify" >> $M/receipt.txt || { echo "evidence FAIL" >> $M/receipt.txt; surv=1; }
+ln -sfn "$GEN" build/formal_mut/.latest.$$ && mv -Tf build/formal_mut/.latest.$$ build/formal_mut/latest   # 跑完才發佈
+if [ "$nt" -eq 0 ]; then echo "=== formal mutation: NOT_RUN (no mutant matched ONLY=${ONLY:-})"; echo "result NOT_RUN" >> $M/receipt.txt; exit 2; fi
+scope=FULL; [ -n "${ONLY:-}" ] && scope="PARTIAL (ONLY=$ONLY)"
+echo "result $scope killed $nk / $nt, UNKNOWN $nu, baselines $nb, exit $([ "$surv" -eq 0 ] && echo 0 || echo 1)" >> $M/receipt.txt
+echo "=== formal mutation [$scope]: $nk / $nt mutants killed ($nu UNKNOWN = induction only, not counted as killed); $nb BMC baselines; receipt: $M/receipt.txt"
 [ "$surv" -eq 0 ] || exit 1

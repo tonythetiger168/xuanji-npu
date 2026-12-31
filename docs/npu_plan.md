@@ -27,15 +27,15 @@
 
 | 面向 | 現況 | 差距 |
 |---|---|---|
-| 數字格式 | 矩陣核 INT8 → INT32; 向量核 FP16 / BF16 / MXFP8 / MXFP4 → FP32 (#19) | 矩陣核無 FP8 / BF16 MAC、無 INT4 權重 |
+| 數字格式 | 矩陣核 INT8 → INT32; 向量核 FP16 / BF16 / MXFP8 / MXFP4 → FP32 (#19) | 已補: 矩陣核 FP8 / BF16 (v6.3.16)、INT4 / MXFP4 權重載入解碼 (v6.3.13)、MX 比例 (v6.3.15); 缺 INT16 啟動值 |
 | 運算單元 | 矩陣核 + 向量 / SFU 核 (#19: softmax / norm / GELU / SiLU kernel 已量測) | attention 融合、MoE 尚未實作 (#20、#25) |
 | 影像運算 | 只有 GEMM (conv 需在外部展開) | 無 conv / depthwise / pixel shuffle / 上採樣路徑 |
 | 頻寬 | 每個命令從 L2 / 外部記憶體讀寫完整張量 | 無 line-buffer / tile 融合 (多層 conv 中間特徵圖留在 SRAM)、無特徵圖壓縮 |
 | 影像子系統 | ISP / JPEG / H.264 / H.265 在 IMS (`docs/ims_interface.md`), 以記憶體交換 | 無 codec / ISP → NPU 的串流輸入 (YUV) |
-| 記憶體 | 共享 L2 | 無計算單元本地 scratchpad, A / B 無法跨命令重用 |
+| 記憶體 | 共享 L2 | 無計算單元本地 scratchpad, A / B 無法跨命令重用 (v6.3.18 的 CU scratchpad 在一個多 tile 命令內重用 A: `docs/npu_next.md` §2) |
 | 小 K 效率 | 單一波次 K=64 時 NPU-4 46%; 連續命令 (v6.3.12 命令重疊) NPU-4 91.7% | NPU-200 (N=32) 小 K 受 C 寫回限制 (K=64 連續命令 34.8%) |
 | 稀疏 | 無 | 無 2:4 結構化稀疏、無 embedding 引擎 |
-| 資料搬移 | 單一循序 DMA | 無 2D/3D stride、gather/scatter、搬移時解壓縮 |
+| 資料搬移 | 2D、gather / scatter、INT4 / MXFP4 解碼、多通道 (v6.3.11–v6.3.13) | 無 3D stride、轉置、特徵圖壓縮 (規格: `docs/npu_next.md`) |
 | 陣列 | N ≤ 16 | 40 TOPS 以上需 N=32 或更多 CU |
 | 軟體 | 無 | 無 tiling / 排程編譯器 |
 | 外部記憶體 | NPU Subsystem 的外部記憶體埠在 SoC 中接死 | DMA 命令在 SoC 中無法完成 (SoC 整合 #26) |

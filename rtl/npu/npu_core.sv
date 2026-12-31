@@ -44,6 +44,16 @@ module npu_core
   input  logic        cmd_mx,            // v6.3.15: MX 區塊比例, C 為 FP32 (見 npu_gemm_cu)
   input  logic        cmd_fp, cmd_bf,    // v6.3.16: 浮點格式 (FP8 / BF16), C 為 FP32 (見 npu_gemm_cu)
   input  logic [25:0] cmd_s_line,        // MX: 比例 line
+  input  logic [15:0] cmd_nt,            // v6.3.18: 多 tile 命令的 tile 數 (0 = 1; 見 npu_gemm_cu)
+  input  logic [25:0] cmd_b_ts, cmd_c_ts,// v6.3.18: 每個 tile 的 B / C line 位移
+  input  logic        cmd_spm,           // v6.3.18: A 放進 CU scratchpad, tile 1 起重用
+  input  logic        cmd_cv,            // v6.3.18: 卷積 (隱式 im2col; 以下參數見 npu_gemm_cu)
+  input  logic [31:0] cmd_xb,
+  input  logic [19:0] cmd_rp,
+  input  logic [23:0] cmd_cp,
+  input  logic [2:0]  cmd_kh, cmd_kw,
+  input  logic        cmd_s2,
+  input  logic [15:0] cmd_ntx,
   // 完成
   output logic        cpl_valid,
   input  logic        cpl_ready,
@@ -83,6 +93,15 @@ module npu_core
     logic        mx;
     logic [25:0] sl;
     logic        fp, bf;
+    logic [15:0] nt;
+    logic [25:0] bts, cts;
+    logic        spm;
+    logic        cv, s2;
+    logic [31:0] xb;
+    logic [19:0] rp;
+    logic [23:0] cp;
+    logic [2:0]  kh, kw;
+    logic [15:0] ntx;
   } cmd_t;
 
   // ---------------- 命令佇列 ----------------
@@ -115,7 +134,8 @@ module npu_core
       q <= '0; q_rd <= '0; q_wr <= '0; q_cnt <= '0;
     end else begin
       if (q_push) begin
-        q[q_wr] <= '{id: cmd_id, a: cmd_a_line, b: cmd_b_line, c: cmd_c_line, k: cmd_k, sa: cmd_a_signed, sb: cmd_b_signed, acc: cmd_acc, mx: cmd_mx, sl: cmd_s_line, fp: cmd_fp, bf: cmd_bf};
+        q[q_wr] <= '{id: cmd_id, a: cmd_a_line, b: cmd_b_line, c: cmd_c_line, k: cmd_k, sa: cmd_a_signed, sb: cmd_b_signed, acc: cmd_acc, mx: cmd_mx, sl: cmd_s_line, fp: cmd_fp, bf: cmd_bf, nt: cmd_nt, bts: cmd_b_ts, cts: cmd_c_ts, spm: cmd_spm,
+                     cv: cmd_cv, s2: cmd_s2, xb: cmd_xb, rp: cmd_rp, cp: cmd_cp, kh: cmd_kh, kw: cmd_kw, ntx: cmd_ntx};
         q_wr <= q_wr + 1'b1;
       end
       if (q_pop) q_rd <= q_rd + 1'b1;
@@ -150,6 +170,9 @@ module npu_core
       .cmd_valid(cu_v[i]), .cmd_ready(cu_ready[i]),
       .cmd_a_line(head.a), .cmd_b_line(head.b), .cmd_c_line(head.c), .cmd_k(head.k),
       .cmd_a_signed(head.sa), .cmd_b_signed(head.sb), .cmd_acc(head.acc), .cmd_mx(head.mx), .cmd_s_line(head.sl), .cmd_fp(head.fp), .cmd_bf(head.bf), .cmd_tag(head.id),
+      .cmd_nt(head.nt), .cmd_b_ts(head.bts), .cmd_c_ts(head.cts), .cmd_spm(head.spm),
+      .cmd_cv(head.cv), .cmd_xb(head.xb), .cmd_rp(head.rp), .cmd_cp(head.cp), .cmd_kh(head.kh), .cmd_kw(head.kw),
+      .cmd_s2(head.s2), .cmd_ntx(head.ntx),
       .done(cu_done[i]), .done_ready(cu_dack[i]), .done_tag(cu_dtag[i]), .busy(cu_busy[i]), .feeding(cu_feed[i]),
       .rd_req(c_rq), .rd_line(c_rl), .rd_gnt(c_rg), .rd_data(c_rd),
       .wr_req(wr_req[i]), .wr_line(wr_line[i]), .wr_data(wr_data[i]), .wr_gnt(wr_gnt[i]));

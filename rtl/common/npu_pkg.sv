@@ -125,8 +125,22 @@ package npu_pkg;
     NPU_OP_NOP    = 3'd3,   // 只回報完成 (wt = 1 時即 fence)
     NPU_OP_VEC    = 3'd4,   // 向量程式: 從 L2 line a 起的 k 個指令 (npu_vec_eng)
     NPU_OP_KV     = 3'd5,   // v6.3.13: paged KV cache 頁管理 / 間接 DMA 索引表 (npu_llm_eng, docs/npu_llm.md)
-    NPU_OP_MOE    = 3'd6    // v6.3.13: MoE dispatch 表 (npu_llm_eng); 7 保留 (當 NOP)
+    NPU_OP_MOE    = 3'd6,   // v6.3.13: MoE dispatch 表 (npu_llm_eng)
+    NPU_OP_XCMD   = 3'd7    // v6.3.18: 描述子命令, a = 描述子的 L2 line (64 B; 格式見 docs/npu_next.md §1)
   } npu_op_e;
+  // v6.3.18 XCMD 描述子的 xop (w0[7:0])
+  // 描述子 w0[3:0] = xop, w0[7:4] = 描述子版本 (須為 NPU_XD_VER, 否則 NOP); XCMD 另需 APB XCMD_CTL.EN = 1 (否則 op 7 = 舊的 NOP)
+  localparam logic [3:0] NPU_XOP_GEMM = 4'd0;    // XGEMM: 多 tile GEMM (+ scratchpad)
+  localparam logic [3:0] NPU_XOP_DMA  = 4'd1;    // XDMA: 3D / 轉置 DMA
+  localparam logic [3:0] NPU_XD_VER   = 4'd1;    // 描述子版本 1 (v6.3.18; 保留位元須為 0, 新欄位以新版本號啟用)
+  // v6.3.18 XDMA 的擴充欄位 (orca_npu_ss 從描述子解出, 經 npu_dma_mc 送到 npu_dma; x = 0 時為舊的 DMA_LD / DMA_ST)
+  typedef struct packed {
+    logic        x;         // 1: XDMA (3D 位址; cmd_cols = n0)
+    logic        tr;        // 1: 轉置 (N × 64 B 區塊; 見 npu_dma)
+    logic [15:0] n1;        // 每面的列數 (0 = 1)
+    logic [31:0] es1, es2;  // 外部列距 / 面距 (line)
+    logic [25:0] ls1, ls2;  // L2 列距 / 面距 (line; 0 = 接續)
+  } npu_xdma_t;
   typedef struct packed {
     npu_op_e     op;
     logic        wt;        // 等待: 先前所有命令完成後才分派

@@ -96,8 +96,10 @@ core TB 每個 seed (200 命令) 約 2 小時 20 分、約 3.9 GB 記憶體 (4 �
 N=32 組態在 CI 只做建置 + smoke (`npu-max-smoke`, 以 npu200 的參數), 收斂在本機分段執行。效能: K=958 單一波次 81.0% (門檻 78%)、K=64 22.1%、K=256 53.8%
 (K=1024 受 slot 上限 958 限制, 與 K=958 相同)。N=32 組態的 mutation 尚未執行 (每個 mutant 重建約 20 分鐘)。
 
-**尚未具備** (列為下一步, 不對外宣稱): BF16 / FP8、稀疏、卷積 / attention 專用資料流、SoC 的 APB 互連與 NoC / DRAM 連接
-(NPU Subsystem 在 SoC 頂層的命令與外部記憶體埠目前接死)、編譯器 / runtime。
+**尚未具備** (列為下一步, 不對外宣稱): 稀疏、卷積 / attention 專用資料流 (卷積、CU scratchpad、3D / 轉置 DMA 的規格見
+`docs/npu_next.md`)、編譯器 / runtime。已具備 (之前列在此處): GEMM 的 FP8 (E4M3 / E5M2) 與 BF16 (v6.3.16, 見「GEMM 浮點格式」)、
+MX 區塊比例 (v6.3.15)、載入時 INT4 / MXFP4 解碼 (v6.3.13); SoC 中 NPU Subsystem 經 APB 視窗下命令 (`orca_npu_ss_apb`),
+外部記憶體埠接到 memory fabric (xuanji-core `rtl/soc/orca_v63_soc.sv`)。
 CPU 的設定 / 命令介面已有: APB4 暫存器 `npu_ss_regs` + 包裝 `orca_npu_ss_apb` (暫存器表與驗證見 `docs/apb.md`)。
 
 ## NPU Subsystem (`orca_npu_ss`)
@@ -120,7 +122,8 @@ npu_core 加上命令前端與 DMA, 成為可以直接下命令的子系統 (由
 | `VEC` (op 4) | 執行 L2 line `a` 起的 `k` 個向量指令 (每 line 4 個; `docs/npu_vec.md`); k = 0 時只回報完成; 遇到非法指令時 `vec_err` 一拍 |
 | `KV` (op 5, v6.3.13) | paged KV cache 頁管理 (ALLOC / FREE / FREE_SEQ / SHARE) 與 MAP (區塊表 → 間接 DMA 的位址表); 欄位與結果見 `docs/npu_llm.md` |
 | `MOE` (op 6, v6.3.13) | 從 L2 的 top-k 結果產生 MoE gather 位址表、combine 表、各 expert 數量; 見 `docs/npu_llm.md` |
-| `NOP` (op 3; 保留的 op 7 同 NOP) | 只回報完成 |
+| `NOP` (op 3; `XCMD_CTL.EN = 0` 時的 op 7 同 NOP) | 只回報完成 |
+| `XCMD` (op 7, v6.3.18; 需 APB `XCMD_CTL.EN = 1`) | 讀 `a` 指向的 64 B 描述子 (w0[7:4] 版本須為 1), 執行 XGEMM / XDMA (docs/npu_next.md §1) |
 
 - **等待旗標 `wt`**: 先前所有命令完成 (結果已寫入, 完成已移入輸出暫存) 後才分派。沒有 `wt` 的命令可與先前的命令並行
   (例如 GEMM 執行時 DMA 載入下一批資料); 軟體須保證並行命令的 L2 / 外部區域不重疊, 否則設 `wt`。

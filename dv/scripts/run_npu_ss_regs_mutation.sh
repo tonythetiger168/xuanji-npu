@@ -56,5 +56,9 @@ mut save_always ".save(ret_save), .d(r_ien)" ".save(1'b1), .d(r_ien)"           
 mut save_none   ".save(ret_save), .d(r_ien)" ".save(1'b0), .d(r_ien)"                                  # 從不存檔
 mut hdr_err     "  wire       hdr = (wa[9:4] == 6'd0);" "  wire       hdr = (wa[9:2] == 8'd0);"     # 表頭保留字報錯
 mut ien_bit31   "    return {w[31], w[2:0]};" "    return {w[30], w[2:0]};"                                # IRQ_ENABLE.BUS_ERR 取錯位元
+mut xen_strb    "if (wa == A_XCTL && pstrb[0]) r_xen <= pwdata[0];" "if (wa == A_XCTL) r_xen <= pwdata[0];"      # XCMD_CTL 忽略 PSTRB (v6.3.18)
+mut xen_bit     "if (wa == A_XCTL && pstrb[0]) r_xen <= pwdata[0];" "if (wa == A_XCTL && pstrb[0]) r_xen <= pwdata[1];"   # EN 取錯位元
+mut xen_rd      "        A_XCTL:     prdata = {31'd0, r_xen};" "        A_XCTL:     prdata = '0;"                  # XCMD_CTL 讀回 0
+mut xen_out     "  assign xcmd_en = r_xen;" "  assign xcmd_en = 1'b1;"                                         # op 7 恆為 XCMD (不相容舊軟體)
 echo "=== npu_ss_regs mutation: $nk / $nt mutants killed"
 [ $surv -eq 0 ] && [ $nk -eq $nt ]

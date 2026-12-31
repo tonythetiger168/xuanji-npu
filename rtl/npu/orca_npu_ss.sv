@@ -7,7 +7,10 @@
 // 命令 (npu_tile_cmd_t, cmd_valid / cmd_ready): 依序進 QD 項佇列, 依序分派 —
 //   GEMM → npu_core (可多個同時在不同 CU 執行); DMA_LD / DMA_ST → npu_dma_mc (NDC 個通道, 最多 NDC 個同時執行);
 //   VEC → 向量引擎 (一次一個); KV / MOE → LLM 引擎 npu_llm_eng (一次一個, v6.3.13; 欄位見 docs/npu_llm.md);
-//   NOP、保留的 op 7、K = 0 的 GEMM / VEC → 直接完成 (L2 不變)。DMA 的 line 數 k = 0 時也立即完成。
+//   NOP、K = 0 的 GEMM / VEC → 直接完成 (L2 不變)。DMA 的 line 數 k = 0 時也立即完成。
+//   XCMD (op 7, v6.3.18; docs/npu_next.md §1): 隊首是 XCMD 且可分派時, 經 host L2 埠 (第三級仲裁 u_harb3) 讀命令的 a 指向的
+//   64 B 描述子, 依 xop 分派: XGEMM → npu_core (多 tile + scratchpad; K = 0 或卷積參數不合法 → NOP);
+//   XDMA → npu_dma_mc (3D / 轉置; 不合法 → NOP); 未知 xop → NOP。描述子讀進 xd 後才分派, 分派時出隊; 等待旗標規則照舊。
 //   DMA 與向量引擎以 npu_l2_arb2 共用一個埠, 再與 LLM 引擎以第二個 npu_l2_arb2 共用 npu_core 的 host L2 埠。VEC 命令執行中遇到非法指令時 vec_err 一拍脈衝
 //   (與該命令的完成同時進入完成槽)。
 //   wt = 1 的命令在先前所有命令「完成」(結果已寫入 L2 / 外部記憶體, 且其完成已移入輸出暫存) 後才分派;
@@ -40,6 +43,7 @@ module orca_npu_ss
 )(
   input  logic clk, rst_n,
   input  logic test_en,
+  input  logic xcmd_en,                 // v6.3.18: 1 = op 7 為 XCMD; 0 (APB 重置值) = op 7 為舊的保留命令 (當 NOP, 不讀描述子)
   // 命令
   input  logic          cmd_valid,
   output logic          cmd_ready,
@@ -100,11 +104,40 @@ module orca_npu_ss
   logic       l_busy;
   logic       c_cmd_ready, d_cmd_ready, v_cmd_ready;
   wire go     = q_hv && (!head.wt || oc == '0);
-  // K = 0 的 GEMM 不送 npu_core (CU 要求 K >= 1), 與 NOP 相同只回報完成 (C 不變)
-  wire h_nop  = head.op == NPU_OP_NOP || head.op > NPU_OP_MOE ||
+  // ---------------- XCMD 描述子 (v6.3.18) ----------------
+  // x_st: X_IDLE → (隊首 XCMD 且 go) X_RD: 讀描述子 (請求保持到 grant) → X_RDY: xd 有效, 分派 (出隊時回到 X_IDLE)
+  typedef enum logic [1:0] { X_IDLE = 2'd0, X_RD = 2'd1, X_RDY = 2'd2 } xst_t;
+  xst_t x_st;
+  logic [511:0] xd;
+  logic         x_rd_gnt;
+  // XCMD_CTL.EN: X_IDLE 時直接用 xcmd_en 判斷佇列頭的 op 7, 離開 X_IDLE 的同一拍存進 x_en_r, 之後到命令出隊都用存下的值
+  // (讀描述子中途改設定不影響這個命令; 前一個 XCMD 執行中關掉 EN, 已排隊的下一個 op 7 依新值當 NOP, 不會先送出描述子讀取)
+  logic x_en_r;
+  wire  x_en   = (x_st == X_IDLE) ? xcmd_en : x_en_r;
+  wire  h_x    = head.op == NPU_OP_XCMD && x_en;
+  wire  x_rdy  = h_x && x_st == X_RDY;
+  wire [3:0]  x_op = xd[3:0];
+  wire        x_ver = xd[7:4] == NPU_XD_VER;   // 描述子版本不符 → NOP
+  wire [15:0] x_k  = xd[31:16];
+  // 卷積 (xd[15] = cv): w8 = xb; w9[19:0] = rp; w10[23:0] = cp; w11: [3:0] Kh [7:4] Kw [9:8] S [25:10] ntx; Kh / Kw 須 1..7、S 須 1 / 2
+  wire [3:0]  x_kh = xd[352 +: 4], x_kw = xd[356 +: 4];
+  wire [1:0]  x_s  = xd[360 +: 2];
+  wire  x_cv_ok = x_kh != '0 && x_kh <= 4'd7 && x_kw != '0 && x_kw <= 4'd7 && (x_s == 2'd1 || x_s == 2'd2);
+  wire  x_gemm = x_ver && x_op == NPU_XOP_GEMM && x_k != '0 && (!xd[15] || x_cv_ok);
+  // XDMA: w0 [8] st [10:9] fmt [11] tr; w1 = L2; w2 = 外部; w3 = {n1, n0}; w4 = es1; w5[15:0] = n2; w6 = es2; w7 / w8 = ls1 / ls2
+  //   總 line 數 n0·n1·n2 (各 0 視為 1) 須 <= 65535; 轉置另需 fmt = 0、n2 = 1、n1 為 N 的倍數; 不合法 → NOP
+  wire [15:0] x_n0 = (xd[96 +: 16] == '0) ? 16'd1 : xd[96 +: 16];
+  wire [15:0] x_n1 = (xd[112 +: 16] == '0) ? 16'd1 : xd[112 +: 16];
+  wire [15:0] x_n2 = (xd[160 +: 16] == '0) ? 16'd1 : xd[160 +: 16];
+  wire [47:0] x_nt = 48'(32'(x_n0) * 32'(x_n1)) * 48'(x_n2);
+  wire  x_tr   = xd[11];
+  wire  x_dma  = x_ver && x_op == NPU_XOP_DMA && x_nt <= 48'd65535 &&
+                 (!x_tr || (xd[10:9] == 2'd0 && x_n2 == 16'd1 && (x_n1 % 16'(N)) == '0));
+  // K = 0 的 GEMM 不送 npu_core (CU 要求 K >= 1), 與 NOP 相同只回報完成 (C 不變); XCMD 在描述子讀到後決定
+  wire h_nop  = head.op == NPU_OP_NOP || (head.op == NPU_OP_XCMD && !x_en) || (x_rdy && !x_gemm && !x_dma) ||
                ((head.op == NPU_OP_GEMM || head.op == NPU_OP_VEC) && head.k == '0);
-  wire g_core = go && head.op == NPU_OP_GEMM && !h_nop;
-  wire g_dma  = go && (head.op == NPU_OP_DMA_LD || head.op == NPU_OP_DMA_ST);
+  wire g_core = go && (head.op == NPU_OP_GEMM || (x_rdy && x_gemm)) && !h_nop;
+  wire g_dma  = go && (head.op == NPU_OP_DMA_LD || head.op == NPU_OP_DMA_ST || (x_rdy && x_dma));
   wire g_vec  = go && head.op == NPU_OP_VEC && !h_nop && !vec_cv;
   wire g_nop  = go && h_nop && !nop_cv;
   // LLM 引擎: 閒置 (含 done 那一拍不算閒置) 且完成槽空時才分派, 所以槽中的 id 不會被下一個命令覆蓋
@@ -112,6 +145,19 @@ module orca_npu_ss
   wire d_take = g_dma && d_cmd_ready;
   wire v_take = g_vec && v_cmd_ready;
   wire q_pop  = (g_core && c_cmd_ready) || d_take || v_take || g_nop || g_llm;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      x_st <= X_IDLE; xd <= '0; x_en_r <= 1'b0;
+    end else begin
+      if (x_st == X_IDLE) x_en_r <= xcmd_en;
+      unique case (x_st)
+        X_IDLE: if (go && h_x) x_st <= X_RD;
+        X_RD:   if (x_rd_gnt) begin xd <= h_rd_data; x_st <= X_RDY; end   // 描述子只在 grant 拍載入
+        default: if (q_pop) x_st <= X_IDLE;            // X_RDY (2'd3 不會出現)
+      endcase
+    end
+  end
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -136,13 +182,22 @@ module orca_npu_ss
   assign hh_rd_req[0] = h_rd_req;  assign hh_rd_line[0] = h_rd_line;  assign h_rd_gnt = hh_rd_gnt[0];  assign h_rd_data = hh_rd_data[0];
   assign hh_wr_req[0] = h_wr_req;  assign hh_wr_line[0] = h_wr_line;  assign hh_wr_data[0] = h_wr_data;  assign h_wr_gnt = hh_wr_gnt[0];
 
+  // GEMM 命令欄位: 一般 GEMM 取自命令 (ext[0] 累加、ext[1] MX + ext[27:2] 比例 line、ext[28] / ext[29] FP8 / BF16);
+  // XGEMM 取自描述子 (w0: [8] sa [9] sb [10] acc [11] mx [12] fp [13] bf [14] spm [31:16] K; w1..w4 = A / B / C / 比例 line;
+  // w5 = nt; w6 / w7 = B / C 的 tile 位移; [15] cv 時 w8..w11 = 卷積參數)
   npu_core #(.N(N), .NCU(NCU), .NB(NB), .DEPTH(DEPTH), .QD(CQD), .NH(NXP)) u_core (
     .clk(clk), .rst_n(rst_n), .test_en(test_en),
     .cmd_valid(g_core), .cmd_ready(c_cmd_ready), .cmd_id(head.id),
-    .cmd_a_line(head.a), .cmd_b_line(head.b), .cmd_c_line(head.c), .cmd_k(head.k),
-    .cmd_a_signed(head.sa), .cmd_b_signed(head.sb), .cmd_acc(head.ext[0]),   // GEMM: ext[0] = 累加 (C += A × B)
-    .cmd_mx(head.ext[1]), .cmd_s_line(head.ext[27:2]),                       // GEMM: ext[1] = MX 區塊比例, ext[27:2] = 比例 line
-    .cmd_fp(head.ext[28]), .cmd_bf(head.ext[29]),                            // GEMM: ext[28] = 浮點 (FP8), ext[29] = BF16 (v6.3.16)
+    .cmd_a_line(h_x ? xd[32 +: 26] : head.a), .cmd_b_line(h_x ? xd[64 +: 26] : head.b),
+    .cmd_c_line(h_x ? xd[96 +: 26] : head.c), .cmd_k(h_x ? x_k : head.k),
+    .cmd_a_signed(h_x ? xd[8] : head.sa), .cmd_b_signed(h_x ? xd[9] : head.sb),
+    .cmd_acc(h_x ? xd[10] : head.ext[0]), .cmd_mx(h_x ? xd[11] : head.ext[1]),
+    .cmd_s_line(h_x ? xd[128 +: 26] : head.ext[27:2]),
+    .cmd_fp(h_x ? xd[12] : head.ext[28]), .cmd_bf(h_x ? xd[13] : head.ext[29]),
+    .cmd_nt(h_x ? xd[160 +: 16] : 16'd0), .cmd_b_ts(h_x ? xd[192 +: 26] : 26'd0),
+    .cmd_c_ts(h_x ? xd[224 +: 26] : 26'd0), .cmd_spm(h_x && xd[14]),
+    .cmd_cv(h_x && xd[15]), .cmd_xb(xd[256 +: 32]), .cmd_rp(xd[288 +: 20]), .cmd_cp(xd[320 +: 24]),
+    .cmd_kh(x_kh[2:0]), .cmd_kw(x_kw[2:0]), .cmd_s2(x_s[1]), .cmd_ntx(xd[362 +: 16]),
     .cpl_valid(c_cpl_valid), .cpl_ready(c_cpl_ready), .cpl_id(c_cpl_id),
     .h_rd_req(hh_rd_req), .h_rd_line(hh_rd_line), .h_rd_gnt(hh_rd_gnt), .h_rd_data(hh_rd_data),
     .h_wr_req(hh_wr_req), .h_wr_line(hh_wr_line), .h_wr_data(hh_wr_data), .h_wr_gnt(hh_wr_gnt),
@@ -170,11 +225,17 @@ module orca_npu_ss
   logic [7:0]   d_cpl_id;
   // DMA 命令欄位: b[15:0] = 2D 每列 line 數 (間接: 每項 line 數), b[17:16] = 載入時解碼格式, b[18] = 間接 (v6.3.13, npu_dma),
   // c = 2D 列距 (間接: 位址表的 L2 line)。每個通道各有 ICG (在 npu_dma_mc 內)。
-  npu_dma_mc #(.NDC(NDC), .OUT(OUT), .NP(NXP)) u_dma (
+  // XDMA (v6.3.18): 欄位取自描述子, 間接不使用
+  npu_xdma_t x_xd;
+  assign x_xd = '{x: h_x, tr: h_x && x_tr, n1: h_x ? xd[112 +: 16] : '0, es1: h_x ? xd[128 +: 32] : '0, es2: h_x ? xd[192 +: 32] : '0,
+                  ls1: h_x ? xd[224 +: 26] : '0, ls2: h_x ? xd[256 +: 26] : '0};
+  npu_dma_mc #(.NDC(NDC), .OUT(OUT), .NP(NXP), .TN(N)) u_dma (
     .clk(clk), .rst_n(rst_n), .test_en(test_en),
-    .cmd_valid(g_dma), .cmd_ready(d_cmd_ready), .cmd_id(head.id), .cmd_st(head.op == NPU_OP_DMA_ST), .cmd_fmt(head.b[17:16]),
-    .cmd_ext(head.ext), .cmd_l2(head.a), .cmd_n(head.k), .cmd_cols(head.b[15:0]), .cmd_stride(head.c),
-    .cmd_ind(head.b[18]), .cmd_list(head.c),
+    .cmd_valid(g_dma), .cmd_ready(d_cmd_ready), .cmd_id(head.id),
+    .cmd_st(h_x ? xd[8] : head.op == NPU_OP_DMA_ST), .cmd_fmt(h_x ? xd[10:9] : head.b[17:16]),
+    .cmd_ext(h_x ? xd[64 +: 32] : head.ext), .cmd_l2(h_x ? xd[32 +: 26] : head.a), .cmd_n(h_x ? x_nt[15:0] : head.k),
+    .cmd_cols(h_x ? xd[96 +: 16] : head.b[15:0]), .cmd_stride(head.c),
+    .cmd_ind(!h_x && head.b[18]), .cmd_list(head.c), .cmd_xd(x_xd),
     .cpl_valid(d_cpl_valid), .cpl_ready(d_cpl_ready), .cpl_id(d_cpl_id), .busy(d_busy),
     .h_rd_req(dd_rd_req), .h_rd_line(dd_rd_line), .h_rd_gnt(dd_rd_gnt), .h_rd_data(dd_rd_data),
     .h_wr_req(dd_wr_req), .h_wr_line(dd_wr_line), .h_wr_data(dd_wr_data), .h_wr_gnt(dd_wr_gnt),
@@ -219,11 +280,23 @@ module orca_npu_ss
     .wr_gnt({v_wr_gnt, d_wr_gnt}),
     .m_rd_req(p_rd_req), .m_rd_line(p_rd_line), .m_rd_gnt(p_rd_gnt), .m_rd_data(h_rd_data),
     .m_wr_req(p_wr_req), .m_wr_line(p_wr_line), .m_wr_data(p_wr_data), .m_wr_gnt(p_wr_gnt));
+  logic         r_rd_req, r_rd_gnt, r_wr_req, r_wr_gnt;
+  logic [25:0]  r_rd_line, r_wr_line;
+  logic [511:0] r_wr_data;
   npu_l2_arb2 u_harb2 (
     .clk(clk), .rst_n(rst_n),
     .rd_req({l_rd_req, p_rd_req}), .rd_line({l_rd_line, p_rd_line}), .rd_gnt({l_rd_gnt, p_rd_gnt}), .rd_data(),
     .wr_req({l_wr_req, p_wr_req}), .wr_line({l_wr_line, p_wr_line}), .wr_data({l_wr_data, p_wr_data}),
     .wr_gnt({l_wr_gnt, p_wr_gnt}),
+    .m_rd_req(r_rd_req), .m_rd_line(r_rd_line), .m_rd_gnt(r_rd_gnt), .m_rd_data(h_rd_data),
+    .m_wr_req(r_wr_req), .m_wr_line(r_wr_line), .m_wr_data(r_wr_data), .m_wr_gnt(r_wr_gnt));
+  // v6.3.18: 第三級 = XCMD 描述子讀取 (只讀; 寫入埠直通)
+  logic x_wr_gnt_unused;
+  npu_l2_arb2 u_harb3 (
+    .clk(clk), .rst_n(rst_n),
+    .rd_req({x_st == X_RD, r_rd_req}), .rd_line({head.a, r_rd_line}), .rd_gnt({x_rd_gnt, r_rd_gnt}), .rd_data(),
+    .wr_req({1'b0, r_wr_req}), .wr_line({26'd0, r_wr_line}), .wr_data({512'd0, r_wr_data}),
+    .wr_gnt({x_wr_gnt_unused, r_wr_gnt}),
     .m_rd_req(h_rd_req), .m_rd_line(h_rd_line), .m_rd_gnt(h_rd_gnt), .m_rd_data(h_rd_data),
     .m_wr_req(h_wr_req), .m_wr_line(h_wr_line), .m_wr_data(h_wr_data), .m_wr_gnt(h_wr_gnt));
 
@@ -309,6 +382,7 @@ module orca_npu_ss
   always @(*) if (rst_n) begin
     assert (f_core_pend <= 8'(CCAP) && f_dma_pend <= 8'(NDC));
     assert (q_cnt <= (QW+1)'(QD));
+    assert (q_wr == q_rd + q_cnt[QW-1:0]);                       // 佇列指標與計數一致 (歸納用)
     assert (cmd_ready == (q_cnt != (QW+1)'(QD)));
     assert (8'(f_acc - f_disp) == 8'(q_cnt));
     assert (8'(f_disp - f_load) == 8'(oc));
@@ -324,10 +398,13 @@ module orca_npu_ss
     // 分派
     assert ($onehot0({g_core, g_dma, g_vec, g_nop, g_llm}));
     if (g_vec) assert (head.k != '0);
-    if (q_hv && head.op > NPU_OP_MOE) assert (h_nop);           // 保留的 op 當 NOP
+    if (x_rdy && !x_gemm && !x_dma) assert (h_nop);             // XCMD: 未知 xop / K = 0 / 不合法的卷積 / 不合法的 XDMA → NOP
+    if (q_pop && h_x) assert (x_st == X_RDY);                   // XCMD 只在描述子讀到後分派
+    if (q_hv && head.op == NPU_OP_XCMD && !x_en) assert (h_nop);   // XCMD_CTL.EN = 0: op 7 = 舊的 NOP
+    if (x_st != X_IDLE) assert (q_hv && head.op == NPU_OP_XCMD && x_en_r);   // 讀描述子 / 等分派期間, 佇列頭一直是啟用中的 XCMD (EN 切換不會讓它變 NOP)
     if (g_llm) assert (!h_nop);
     if (q_pop && head.wt) assert (oc == '0);
-    if (g_core) assert (head.k != '0);
+    if (g_core) assert ((h_x ? x_k : head.k) != '0);             // XGEMM 的 K 在描述子
     if (q_hv && (!head.wt || oc == '0) &&
         ((head.op == NPU_OP_GEMM && !h_nop && c_cmd_ready) ||
          ((head.op == NPU_OP_DMA_LD || head.op == NPU_OP_DMA_ST) && d_cmd_ready) ||
