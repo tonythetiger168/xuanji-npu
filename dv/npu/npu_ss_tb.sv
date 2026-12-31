@@ -761,7 +761,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     d[128 +: 26] = pick_l2(1);
     // v6.3.19 輸出格式 (w12 / w13): 約 1/3 of ≠ 0 (多半不累加; 累加或 N = 4 → NOP), 輸出比例 line 有時與 MX 比例 line 相同
     d[384 +: 32] = {29'($urandom()), 1'($urandom()), rnd(35) ? 2'(ur(1, 3)) : 2'd0};
-    if (d[385:384] != 2'd0 && rnd(70)) d[10] = 1'b0;   // 其餘可能累加 (→ NOP)
+    if (d[385:384] != 2'd0) d[10] = rnd(45);              // of ≠ 0 時 45% 累加 (版本 2 → NOP; 版本 1 → 一般累加)
     d[416 +: 32] = {6'($urandom()), rnd(30) ? d[128 +: 26] : pick_l2(1)};
     // 描述子版本: 輸出格式只在版本 2 解讀。of ≠ 0 多半用版本 2; 其餘留版本 1 (w12 / w13 非 0 也必須照 FP32 / INT32 寫回)
     if (d[7:0] == {NPU_XD_VER, NPU_XOP_GEMM} && ((d[385:384] != 2'd0) ? rnd(80) : rnd(40))) d[7:4] = NPU_XD_VER2;
