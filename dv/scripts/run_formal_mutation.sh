@@ -10,7 +10,7 @@ nk=0; nt=0; surv=0; nu=0
 mut() {   # block rtl name old new
   local b=$1 f=$2 n=$1.$3                 # 名稱加區塊前綴 (不同區塊可用同名 mutant, 工作目錄不互相覆蓋)
   [ -n "${ONLY:-}" ] && [ "$b" != "$ONLY" ] && return   # ONLY=<區塊>: 只跑該區塊的 mutant
-  python3 - "$4" "$5" "$M/$n.sv" "$f" <<'PY' || { echo "$n: pattern not found"; surv=1; return; }
+  python3 - "$4" "$5" "$M/$n.sv" "$f" <<'PY' || { nt=$((nt + 1)); mkdir -p $M/$n; record "$n" PATTERN_NOT_FOUND "mutation pattern not in RTL"; return; }
 import sys
 o, nw, out, f = sys.argv[1:5]
 s = open(f).read()
@@ -25,32 +25,51 @@ PY
   sv2v -DFORMAL -DFORMAL_TOP_$b -E Assert -Irtl/common rtl/common/npu_pkg.sv $extra $M/$n.sv > $M/$n/$b.v
   cp formal/$b/$b.sby $M/$n/
   (cd $M/$n && timeout 1800 sby -f $b.sby prove > sby.log 2>&1)
-  # 只有證明真的失敗 (FAIL: 反例 / UNKNOWN: 歸納找到反例) 才算抓到; 逾時或工具錯誤不算
-  if grep -qE "DONE \((FAIL|UNKNOWN)" $M/$n/sby.log && [[ "$b" =~ ^(npu_l2_xbar|npu_ss_dma|npu_dma|npu_rr_lock|npu_dma_mc)$ ]]; then
-    # npu_l2_xbar / npu_ss_dma 的歸納需要引用內部狀態的輔助不變式: 另以 BMC (深度 30, 拿掉輔助不變式) 確認
-    # mutant 違反的是埠層級的性質 (真的反例), 而不只是輔助不變式
-    sv2v -DFORMAL -DFORMAL_TOP_$b -DFORMAL_NO_HELPER -E Assert -Irtl/common rtl/common/npu_pkg.sv $extra $M/$n.sv > $M/$n/$b.v
-    sed 's/^prove: mode prove/prove: mode bmc/; s/^prove: depth [0-9]*/prove: depth 30/' formal/$b/$b.sby > $M/$n/$b.sby
-    [[ "$b" =~ ^(npu_l2_xbar|npu_ss_dma|npu_dma|npu_dma_mc)$ ]] && sed -i "s/^smtbmc z3/abc bmc3/" $M/$n/$b.sby   # 陣列 / 寬計數器: z3 BMC 30 拍太慢, 改用 ABC bmc3
-    # npu_ss_dma (32 bit 位址、16 bit 計數器) 無輔助不變式時 BMC 每拍成本急增 (第 10 拍約 20 分鐘): 只做 8 拍 —
-    # 每個 DMA mutant 在 cols = 1、n 小的命令下幾拍內就違反埠層級的位址 / 資料性質
-    [[ "$b" =~ ^(npu_ss_dma|npu_dma)$ ]] && sed -i "s/^prove: depth 30/prove: depth ${BMC_DEPTH:-8}/" $M/$n/$b.sby
-    (cd $M/$n && timeout 1800 sby -f $b.sby prove > bmc.log 2>&1)
-    # ABC 回報 FAIL (反例) 時 sby 可能無法產生波形而報 ERROR, 以 engine 的結果為準
-    if grep -qE "DONE \(FAIL|returned FAIL" $M/$n/bmc.log; then nk=$((nk + 1)); echo "$n: killed (BMC counterexample, port-level property)"
-    else echo "$n: SURVIVED (only the helper invariants fail)"; surv=1; fi
-  elif grep -qE "DONE \(FAIL" $M/$n/sby.log; then
-    nk=$((nk + 1)); echo "$n: killed (FAIL: basecase counterexample)"
-  elif grep -qE "DONE \(UNKNOWN" $M/$n/sby.log; then
-    nk=$((nk + 1)); nu=$((nu + 1)); echo "$n: killed (UNKNOWN: induction only, no basecase counterexample within depth)"
-  elif grep -q "DONE (PASS" $M/$n/sby.log; then echo "$n: SURVIVED"; surv=1
+  # 嚴格分類 (每個 mutant 一個結果, 寫進 $M/receipt.txt, 含原始 log 的 sha256):
+  #   killed      = prove 的 basecase 反例 (DONE FAIL), 或 BMC 找到埠層級 / 原設定的反例
+  #   UNKNOWN     = 只有歸納失敗、BMC 在深度內沒有反例 → 不算 kill (non-pass)
+  #   SURVIVED    = prove 通過
+  #   INCONCLUSIVE= 逾時 / 工具錯誤 (non-pass)
+  local st why log=$M/$n/sby.log
+  if grep -qE "DONE \(FAIL" $log && ! [[ "$b" =~ ^(npu_l2_xbar|npu_ss_dma|npu_dma|npu_rr_lock|npu_dma_mc)$ ]]; then
+    st=killed; why="prove basecase counterexample"
+  elif grep -qE "DONE \((FAIL|UNKNOWN)" $log; then
+    # 歸納失敗 (或含輔助不變式的區塊): 以 BMC 確認真的反例。輔助不變式引用內部狀態的區塊拿掉輔助不變式, 只看埠層級性質
+    local def=""; [[ "$b" =~ ^(npu_l2_xbar|npu_ss_dma|npu_dma|npu_rr_lock|npu_dma_mc)$ ]] && def="-DFORMAL_NO_HELPER"
+    sv2v -DFORMAL -DFORMAL_TOP_$b $def -E Assert -Irtl/common rtl/common/npu_pkg.sv $extra $M/$n.sv > $M/$n/bmc_$b.v
+    local d=30; [[ "$b" =~ ^(npu_ss_dma|npu_dma)$ ]] && d=${BMC_DEPTH:-8}
+    abc_bmc $M/$n $b $d; st=$BMC_ST; why=$BMC_WHY
+    [ "$st" = nocex ] && { st=UNKNOWN; why="induction only; BMC depth $d found no counterexample"; }
+  elif grep -q "DONE (PASS" $log; then st=SURVIVED; why="prove PASS"
   else
-    # 歸納逾時: 以 ABC bmc3 (深度 30) 找反例 (未植入錯誤的設計在同一設定下必須通過, run_formal.sh 的 prove 已保證)
-    sed 's/^prove: mode prove/prove: mode bmc/; s/^prove: depth [0-9]*/prove: depth 30/; s/^smtbmc z3/abc bmc3/' formal/$b/$b.sby > $M/$n/bmc.sby
-    (cd $M/$n && timeout 1800 sby -f bmc.sby prove > bmc3.log 2>&1)
-    if grep -q "was asserted in frame" $M/$n/bmc3.log; then nk=$((nk + 1)); echo "$n: killed (ABC bmc3 counterexample, $(grep -oE 'frame [0-9]+' $M/$n/bmc3.log | head -1))"
-    else echo "$n: INCONCLUSIVE (timeout / tool error)"; surv=1; fi
+    abc_bmc_plain $M/$n $b 30; st=$BMC_ST; why="prove timeout/error; $BMC_WHY"
+    [ "$st" = nocex ] && st=INCONCLUSIVE
   fi
+  record "$n" "$st" "$why"
+}
+# BMC: 用 sby 產生 AIGER 模型後直接跑 yosys-abc bmc3 (yowasp sby 的 abc 引擎在讀見證對照表時會當掉, 不用它的結果)
+abc_run() {   # dir depth -> BMC_ST (killed / nocex / INCONCLUSIVE), BMC_WHY
+  local dir=$1 d=$2 aig
+  aig=$(ls $dir/*_bmc/model/design_aiger.aig 2>/dev/null | head -1)
+  if [ -z "$aig" ]; then BMC_ST=INCONCLUSIVE; BMC_WHY="no AIGER model (sby error, see bmc.log)"; return; fi
+  timeout 1800 yosys-abc -c "read_aiger $aig; fold; strash; bmc3 -F $d -v" > $dir/abc.log 2>&1
+  if grep -qE "was asserted in frame" $dir/abc.log; then BMC_ST=killed; BMC_WHY="BMC counterexample ($(grep -oE 'frame [0-9]+' $dir/abc.log | head -1))"
+  elif grep -qE "No output asserted in [0-9]+ frames|Reached limit on the number of timeframes" $dir/abc.log; then BMC_ST=nocex; BMC_WHY="no counterexample in $d frames"
+  else BMC_ST=INCONCLUSIVE; BMC_WHY="abc error / timeout (abc.log)"; fi
+}
+abc_bmc() {   # dir block depth: 用 bmc_<block>.v (可能拿掉輔助不變式)
+  local dir=$1 b=$2 d=$3
+  sed 's/^prove: mode prove/prove: mode bmc/; s/^prove: depth [0-9]*/prove: depth 1/; s/^smtbmc z3/abc bmc3/' formal/$b/$b.sby \
+    | sed "s/^$b.v\$/bmc_$b.v/; s/^read_verilog -sv -formal $b.v/read_verilog -sv -formal bmc_$b.v/" > $dir/bmc.sby
+  (cd $dir && rm -rf bmc_bmc bmc_prove && timeout 1800 sby -f bmc.sby prove > bmc.log 2>&1; mv -T bmc_prove bmc_bmc 2>/dev/null)
+  abc_run $dir $d
+}
+abc_bmc_plain() { local dir=$1 b=$2; cp $dir/$b.v $dir/bmc_$b.v; abc_bmc $dir $b $3; }
+record() {   # name status reason
+  local h; h=$(cat $M/$1/*.log 2>/dev/null | sha256sum | cut -c1-16)
+  printf '%-34s %-12s %s  logs-sha256:%s\n' "$1" "$2" "$3" "$h" >> $M/receipt.txt
+  echo "$1: $2 ($3)"
+  case $2 in killed) nk=$((nk + 1)) ;; UNKNOWN) nu=$((nu + 1)); surv=1 ;; *) surv=1 ;; esac
 }
 D=rtl/npu/npu_ss_dma.sv
 mut npu_ss_dma $D done_early  "assign done      = act && (wr == n);" "assign done      = act && (iss == n);"
@@ -194,5 +213,16 @@ mut orca_npu_ss $T x_en_idle   "  wire  x_en   = (x_st == X_IDLE) ? xcmd_en : x_
 mut orca_npu_ss $T x_off_nop   "(head.op == NPU_OP_XCMD && !x_en) ||" "1'b0 ||"
 mut orca_npu_ss $T llm_clr     "else if (load && sel[4]) llm_cv <= 1'b0;" "else if (load) llm_cv <= 1'b0;"
 mut orca_npu_ss $T vec_oc      "if (v_take) vec_id <= head.id;" "if (g_vec) vec_id <= head.id;"
-echo "=== formal mutation: $nk / $nt mutants killed ($((nk - nu)) by a basecase counterexample, $nu by induction only)"
+# 基準: 未植入錯誤的設計在 mutant 用的同一個 BMC 設定 (拿掉輔助不變式、同深度) 下必須沒有反例, 否則上面的 BMC kill 不可信
+for b in npu_ss_dma npu_dma npu_l2_xbar npu_rr_lock npu_dma_mc; do
+  [ -n "${ONLY:-}" ] && [ "$b" != "$ONLY" ] && continue
+  mkdir -p $M/base.$b; extra=""; [ -f formal/$b/stubs.sv ] && extra=formal/$b/stubs.sv
+  [ "$b" = npu_dma_mc ] && extra="$extra rtl/npu/npu_rr_lock.sv"
+  sv2v -DFORMAL -DFORMAL_TOP_$b -DFORMAL_NO_HELPER -E Assert -Irtl/common rtl/common/npu_pkg.sv $extra rtl/npu/$b.sv > $M/base.$b/bmc_$b.v
+  d=30; [[ "$b" =~ ^(npu_ss_dma|npu_dma)$ ]] && d=${BMC_DEPTH:-8}
+  abc_bmc $M/base.$b $b $d
+  if [ "$BMC_ST" = nocex ]; then echo "baseline $b: PASS (no counterexample in $d frames)"; printf '%-34s %-12s %s\n' "base.$b" baseline-ok "$BMC_WHY" >> $M/receipt.txt
+  else echo "baseline $b: FAIL ($BMC_ST: $BMC_WHY)"; printf '%-34s %-12s %s\n' "base.$b" baseline-FAIL "$BMC_WHY" >> $M/receipt.txt; surv=1; fi
+done
+echo "=== formal mutation: $nk / $nt mutants killed ($nu UNKNOWN = induction only, not counted as killed); receipt: $M/receipt.txt"
 [ "$surv" -eq 0 ] || exit 1
