@@ -153,6 +153,8 @@ mut x_en_samp    $TILE "      if (x_st == X_IDLE) x_en <= xcmd_en;" "      x_en 
 mut x_ver_chk    $TILE "  wire        x_ver = xd[7:4] == NPU_XD_VER || xd[7:4] == NPU_XD_VER2;" "  wire        x_ver = 1'b1;"   # 描述子版本不檢查
 mut x_ver2_no    $TILE "  wire        x_ver = xd[7:4] == NPU_XD_VER || xd[7:4] == NPU_XD_VER2;" "  wire        x_ver = xd[7:4] == NPU_XD_VER;"   # 版本 2 當成不合法
 [ $N -ge 8 ] && mut x_v1_of $TILE "  wire        x_v2 = xd[7:4] == NPU_XD_VER2;" "  wire        x_v2 = 1'b1;"   # 版本 1 也解讀輸出格式 (保留位元)
+[ $N -ge 8 ] && mut x_of_acc $TILE "  wire  x_of_ok = x_of == 2'd0 || (N >= 8 && !xd[10]);" "  wire  x_of_ok = x_of == 2'd0 || N >= 8;"   # 輸出格式 + 累加沒有當 NOP
+[ $N -ge 8 ] && mut x_os_v2 $TILE "  wire [25:0] x_os = x_v2 ? xd[416 +: 26] : 26'd0;" "  wire [25:0] x_os = xd[384 +: 26];"   # FP8 輸出比例 line 取錯 word
 mut x_cv_ok      $TILE "(!xd[15] || x_cv_ok)" "1'b1"                                                            # 不合法的卷積參數仍執行
 mut x_nt         $TILE ".cmd_nt(h_x ? xd[160 +: 16] : 16'd0)" ".cmd_nt(16'd0)"                                  # XGEMM tile 數未傳
 mut x_k          $TILE "wire [15:0] x_k  = xd[31:16];" "wire [15:0] x_k  = xd[30:15];"                          # K 欄位位置錯

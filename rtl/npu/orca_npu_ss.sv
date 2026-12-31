@@ -124,7 +124,6 @@ module orca_npu_ss
   //   of ≠ 0 須 N >= 8 且不累加 (w0[10] = 0), 否則 NOP
   wire        x_v2 = xd[7:4] == NPU_XD_VER2;
   wire [1:0]  x_of = x_v2 ? xd[384 +: 2] : 2'd0;
-  wire        x_ot = x_v2 && xd[386];
   wire [25:0] x_os = x_v2 ? xd[416 +: 26] : 26'd0;
   wire  x_of_ok = x_of == 2'd0 || (N >= 8 && !xd[10]);
   wire  x_gemm = x_ver && x_op == NPU_XOP_GEMM && x_k != '0 && (!xd[15] || x_cv_ok) && x_of_ok;
@@ -203,7 +202,7 @@ module orca_npu_ss
     .cmd_c_ts(h_x ? xd[224 +: 26] : 26'd0), .cmd_spm(h_x && xd[14]),
     .cmd_cv(h_x && xd[15]), .cmd_xb(xd[256 +: 32]), .cmd_rp(xd[288 +: 20]), .cmd_cp(xd[320 +: 24]),
     .cmd_kh(x_kh[2:0]), .cmd_kw(x_kw[2:0]), .cmd_s2(x_s[1]), .cmd_ntx(xd[362 +: 16]),
-    .cmd_of(h_x ? x_of : 2'd0), .cmd_ot(x_ot), .cmd_os_line(x_os),
+    .cmd_of(h_x ? x_of : 2'd0), .cmd_ot(xd[386]),   /* 版面只在 of ≠ 0 (版本 2) 時有作用 */ .cmd_os_line(x_os),
     .cpl_valid(c_cpl_valid), .cpl_ready(c_cpl_ready), .cpl_id(c_cpl_id),
     .h_rd_req(hh_rd_req), .h_rd_line(hh_rd_line), .h_rd_gnt(hh_rd_gnt), .h_rd_data(hh_rd_data),
     .h_wr_req(hh_wr_req), .h_wr_line(hh_wr_line), .h_wr_data(hh_wr_data), .h_wr_gnt(hh_wr_gnt),

@@ -331,7 +331,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     x.wl = (x.of == 0) ? CL : (x.of == 1) ? N * N / 32 : N * N / 64;
     return x;
   endfunction
-  int unsigned n_xcvg_gen = 0, n_xcvg = 0, n_xof = 0, n_xv1r = 0;   // n_xv1r: 版本 1 且 w12 / w13 非 0 (必須忽略)
+  int unsigned n_xcvg_gen = 0, n_xcvg = 0, n_xof = 0, n_xv1r = 0, n_xofacc = 0;   // n_xofacc: 版本 2、輸出格式 ≠ 0 且累加 (必須 NOP)   // n_xv1r: 版本 1 且 w12 / w13 非 0 (必須忽略)
   int unsigned n_xg = 0, n_xg_mt = 0, n_xnop = 0, n_xd = 0, n_xtr = 0, n_xcv = 0, n_xtr_e[3] = '{0, 0, 0};
   // XDMA 描述子 (v6.3.18): 欄位與合法性 (同 orca_npu_ss); 每個外部 line 的 (外部, L2) 位址表
   typedef struct { bit ok, st, tr; int fmt, tes, n0, n1, n2; logic [31:0] ext, es1, es2; logic [25:0] l2, ls1, ls2; } xd_t;
@@ -753,7 +753,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     d[128 +: 26] = pick_l2(1);
     // v6.3.19 輸出格式 (w12 / w13): 約 1/3 of ≠ 0 (多半不累加; 累加或 N = 4 → NOP), 輸出比例 line 有時與 MX 比例 line 相同
     d[384 +: 32] = {29'($urandom()), 1'($urandom()), rnd(35) ? 2'(ur(1, 3)) : 2'd0};
-    if (d[385:384] != 2'd0 && rnd(85)) d[10] = 1'b0;
+    if (d[385:384] != 2'd0 && rnd(70)) d[10] = 1'b0;   // 其餘可能累加 (→ NOP)
     d[416 +: 32] = {6'($urandom()), rnd(30) ? d[128 +: 26] : pick_l2(1)};
     // 描述子版本: 輸出格式只在版本 2 解讀。of ≠ 0 多半用版本 2; 其餘留版本 1 (w12 / w13 非 0 也必須照 FP32 / INT32 寫回)
     if (d[7:0] == {NPU_XD_VER, NPU_XOP_GEMM} && ((d[385:384] != 2'd0) ? rnd(80) : rnd(40))) d[7:4] = NPU_XD_VER2;
@@ -858,7 +858,13 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       xd_t y = xd_dec(d);
       if (x.ok) begin n_xg++; n_xg_mt += (x.nt > 1); n_xcv += d[15]; n_xcvg += d[15] && (d[352 +: 4] != 1 || d[356 +: 4] != 1 || d[360 +: 2] != 1 || x.nt > 1);
         n_xof += (x.of != 0); n_xv1r += (d[7:4] == NPU_XD_VER && (d[384 +: 32] != 0 || d[416 +: 32] != 0)); end
-      else if (y.ok) begin n_xd++; n_xtr += y.tr; if (y.tr) n_xtr_e[y.tes]++; end else n_xnop++;
+      else if (y.ok) begin n_xd++; n_xtr += y.tr; if (y.tr) n_xtr_e[y.tes]++; end
+      else begin
+        logic [511:0] d0;
+        n_xnop++;
+        d0 = d; d0[10] = 1'b0;                                     // 只因「輸出格式 + 累加」而 NOP 的 XGEMM
+        if (xg_dec(d0).ok && xg_dec(d0).of != 0) n_xofacc++;
+      end
     end
   endfunction
 
@@ -1736,10 +1742,10 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       x_dir = 0;
     end
     vec_k0();
-    $display("NPUSS: XGEMM with output format (BF16 / FP8, descriptor version 2) %0d; version 1 with non-zero w12 / w13 (ignored) %0d", n_xof, n_xv1r);
+    $display("NPUSS: XGEMM with output format (BF16 / FP8, descriptor version 2) %0d; version 1 with non-zero w12 / w13 (ignored) %0d; with acc (NOP) %0d", n_xof, n_xv1r, n_xofacc);
     $display("NPUSS: N=%0d NCU=%0d NB=%0d seed=%0d batches=%0d cmds=%0d (KV %0d MOE %0d XGEMM %0d (multi-tile %0d conv %0d, general %0d) XDMA %0d (transpose %0d: 1/2/4 B %0d/%0d/%0d) XCMD-NOP %0d) resets=%0d errors=%0d",
              N, NCU, NB, seed, n_batch, n_cmds, n_kv, n_moe, n_xg, n_xg_mt, n_xcv, n_xcvg, n_xd, n_xtr, n_xtr_e[0], n_xtr_e[1], n_xtr_e[2], n_xnop, n_rst, n_err);
-    if (n_batch >= 20 && (n_xg == 0 || n_xg_mt == 0 || n_xnop == 0 || n_xd == 0 || n_xtr == 0 || n_xcvg == 0 || (N >= 8 && (n_xof == 0 || n_xv1r == 0)))) begin $display("ERROR: XCMD not exercised"); n_err++; end
+    if (n_batch >= 20 && (n_xg == 0 || n_xg_mt == 0 || n_xnop == 0 || n_xd == 0 || n_xtr == 0 || n_xcvg == 0 || (N >= 8 && (n_xof == 0 || n_xv1r == 0 || n_xofacc == 0)))) begin $display("ERROR: XCMD not exercised"); n_err++; end
     if (n_err == 0) $display("TB PASS"); else $display("TB FAIL");
     $finish;
   end
