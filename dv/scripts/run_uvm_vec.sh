@@ -7,11 +7,39 @@
 # 用法: dv/scripts/run_uvm_vec.sh [seeds=4] [n_ins=6000] [eng_cmds=60]
 #   RESUME=1: 建置清單 (所有原始碼 / include 目錄檔案的 sha256、Verilator 版本、建置參數) 相同時沿用執行檔
 #   ONLY=<regex>: 只跑名稱相符的執行 → 結果標成 PARTIAL (不是 PASS); 沒有相符的執行 → FAIL
-#   REPORT_ONLY=1: 不執行, 只讀既有的 coverage 檔出報告 → 標成 REPORT-ONLY (不宣稱 PASS)
+#   REPORT_ONLY=1: 完全唯讀 (不論 RESUME): 不 mkdir / rm / 產生 FSM / 建置 / 模擬, 不改任何既有檔;
+#     只讀上一次完成的執行寫下的 report.manifest (執行紀錄 + 每個 coverage 檔的 sha256), 驗證後複製到暫存目錄出報告
+#     → 標成 REPORT-ONLY (不宣稱 PASS); 沒有 manifest、缺檔或 sha256 不符 → 明確 non-pass (exit 1), 不會建立新的執行
+#   UVM_VEC_DIR=<dir>: 建置 / 結果目錄 (預設 build/uvm_vec)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 NS=${1:-4}; NI=${2:-6000}; NC=${3:-60}
-B=$PWD/build/uvm_vec; [ "${RESUME:-0}" = 1 ] || rm -rf "$B"; mkdir -p "$B"; [ "${REPORT_ONLY:-0}" = 1 ] || rm -f "$B"/cov_*.dat; rm -f "$B/runs.txt"
+B=${UVM_VEC_DIR:-$PWD/build/uvm_vec}
+cov_reports() {   # $1 = coverage 檔所在目錄
+  local fail=0
+  echo "=== RTL structural coverage (line / branch / expr / toggle / fsm)"
+  python3 dv/scripts/cov_report.py "$1"/cov_*.dat --by-module --rtl "^(rtl/(npu/npu_vec(_eng)?|fp/(fp_max|fp_small_dec|fp_mx_scale|fp_from_int|fp_fma|fp_small_enc))\.sv|${B#$PWD/}/fsm_)" \
+    --expect rtl/npu/npu_vec.sv --expect rtl/npu/npu_vec_eng.sv --expect rtl/fp/fp_max.sv --expect rtl/fp/fp_small_dec.sv --expect rtl/fp/fp_mx_scale.sv \
+    --expect rtl/fp/fp_from_int.sv --expect rtl/fp/fp_fma.sv --expect rtl/fp/fp_small_enc.sv \
+    --waivers dv/vec/waivers.txt --require 100 --list "${LIST:-40}" || fail=1
+  echo "=== functional coverage (covergroup) + SVA cover (user)"
+  python3 dv/scripts/cov_report.py "$1"/cov_*.dat --by-module --rtl '^dv/vec/npu_vec(_eng)?_sva' --types covergroup,user \
+    --expect dv/vec/npu_vec_sva.sv --expect dv/vec/npu_vec_eng_sva.sv --waivers dv/vec/waivers.txt --require 100 --list "${LIST:-40}" || fail=1
+  return $fail
+}
+
+if [ "${REPORT_ONLY:-0}" = 1 ]; then
+  # 唯讀分流: 在任何 mkdir / rm / FSM / 建置之前; B 裡的檔案一律不寫
+  [ -f "$B/report.manifest" ] || { echo "##### uvm vec REPORT-ONLY NOT AVAILABLE (no report.manifest in $B from a completed run; nothing was run or changed)"; exit 1; }
+  S=$(mktemp -d "${TMPDIR:-/tmp}/uvm_vec_report.XXXXXX"); trap 'rm -rf "$S"' EXIT
+  GEN=$(python3 dv/scripts/report_manifest.py check "$B" "$S") || { echo "##### uvm vec REPORT-ONLY NOT AVAILABLE (manifest check failed; nothing was run or changed)"; exit 1; }
+  echo "REPORT-ONLY generation: $GEN"
+  rc=0; cov_reports "$S" || rc=1
+  [ $rc -eq 0 ] || { echo "##### uvm vec REPORT-ONLY: coverage below requirement (not a PASS)"; exit 1; }
+  echo "##### uvm vec REPORT-ONLY (no runs in this invocation; coverage from the recorded generation, not a PASS)"; exit 0
+fi
+
+[ "${RESUME:-0}" = 1 ] || rm -rf "$B"; mkdir -p "$B"; rm -f "$B"/cov_*.dat "$B/runs.txt" "$B/report.manifest"
 PKG="rtl/common/npu_pkg.sv rtl/common/npu_vec_pkg.sv rtl/common/clock_gate.sv"
 FP="rtl/fp/fp_add.sv rtl/fp/fp_mul.sv rtl/fp/fp_narrow.sv rtl/fp/fp_widen.sv rtl/fp/sfu.sv rtl/fp/fp_max.sv rtl/fp/fp_small_dec.sv rtl/fp/fp_mx_scale.sv rtl/fp/fp_from_int.sv rtl/fp/fp_fma.sv rtl/fp/fp_small_enc.sv"
 python3 dv/scripts/gen_fsm_cov.py -I rtl/common $PKG rtl/npu/npu_vec.sv rtl/npu/npu_vec_eng.sv --top npu_vec_eng --split -o "$B/fsm_new" --json "$B/fsm.json" > "$B/fsm.txt"
@@ -23,7 +51,7 @@ export UVM_B="$B" UVM_NS="$NS" UVM_NI="$NI" UVM_NC="$NC" \
   UVM_SRC_E="$PKG $FP rtl/npu/npu_vec.sv dv/vec/npu_vec_sva.sv rtl/npu/npu_vec_eng.sv dv/vec/npu_vec_eng_sva.sv $FSME dv/uvm/vec/vec_eng_top.vlt dv/uvm/vec/vec_eng_top.sv"
 fail=0
 
-PYTHONPATH=$PWD/dv/uvm/vec${PYTHONPATH:+:$PYTHONPATH} REPORT_ONLY=${REPORT_ONLY:-0} python3 - <<'PYEOF' || fail=1
+PYTHONPATH=$PWD/dv/uvm/vec${PYTHONPATH:+:$PYTHONPATH} python3 - <<'PYEOF' || fail=1
 import os, re, sys
 from cocotb_tools.runner import Verilator
 
@@ -81,8 +109,6 @@ for r_ in (1, 2):
     runs.append((re_, 'vec_eng_top', 'VecEngTest', 'eng_rand%d' % r_, {'SEED': r_, 'NCMD': nc, 'GNT_P': 50},
                  ['+verilator+rand+reset+2', '+verilator+seed+%d' % r_]))
 only = e.get('ONLY')
-if e.get('REPORT_ONLY') == '1':
-    sys.exit(0)
 import time, xml.etree.ElementTree as ET
 bad = npass = nrun = 0
 for r, top, tc, name, env, pa in runs:
@@ -140,20 +166,11 @@ open(b + '/runs.txt', 'w').write('%d %d %d\n' % (nrun, len(runs), npass))
 sys.exit(bad)
 PYEOF
 # cocotb 以絕對路徑編譯: coverage 檔內的路徑改成相對於 repo (與 SV 測試平台的報告、waiver 一致)
-for f in "$B"/cov_*.dat; do sed -i "s#$PWD/##g" "$f"; done
-echo "=== RTL structural coverage (line / branch / expr / toggle / fsm)"
-python3 dv/scripts/cov_report.py "$B"/cov_*.dat --by-module --rtl "^(rtl/(npu/npu_vec(_eng)?|fp/(fp_max|fp_small_dec|fp_mx_scale|fp_from_int|fp_fma|fp_small_enc))\.sv|${B#$PWD/}/fsm_)" \
-  --expect rtl/npu/npu_vec.sv --expect rtl/npu/npu_vec_eng.sv --expect rtl/fp/fp_max.sv --expect rtl/fp/fp_small_dec.sv --expect rtl/fp/fp_mx_scale.sv \
-  --expect rtl/fp/fp_from_int.sv --expect rtl/fp/fp_fma.sv --expect rtl/fp/fp_small_enc.sv \
-  --waivers dv/vec/waivers.txt --require 100 --list "${LIST:-40}" || fail=1
-echo "=== functional coverage (covergroup) + SVA cover (user)"
-python3 dv/scripts/cov_report.py "$B"/cov_*.dat --by-module --rtl '^dv/vec/npu_vec(_eng)?_sva' --types covergroup,user \
-  --expect dv/vec/npu_vec_sva.sv --expect dv/vec/npu_vec_eng_sva.sv --waivers dv/vec/waivers.txt --require 100 --list "${LIST:-40}" || fail=1
-if [ "${REPORT_ONLY:-0}" = 1 ]; then
-  echo "##### uvm vec REPORT-ONLY (no runs in this invocation; coverage from existing files, not a PASS)"; [ "$fail" -eq 0 ] || exit 1; exit 0
-fi
+for f in "$B"/cov_*.dat; do [ -e "$f" ] || continue; sed -i "s#$PWD/##g" "$f"; done
+cov_reports "$B" || fail=1
 [ -f "$B/runs.txt" ] || { echo "##### uvm vec FAIL (no run record)"; exit 1; }
 read -r NRUN NALL NPASS < "$B/runs.txt"
+python3 dv/scripts/report_manifest.py write "$B"     # 本次執行紀錄 + coverage 檔 sha256, 給之後的 REPORT_ONLY 唯讀使用
 [ "$fail" -ne 0 ] && { echo "##### uvm vec FAIL"; exit 1; }
 [ "$NRUN" -ne "$NALL" ] && { echo "##### uvm vec PARTIAL ($NRUN of $NALL runs, all PASS; not a full acceptance)"; exit 0; }
 echo "##### uvm vec PASS"
