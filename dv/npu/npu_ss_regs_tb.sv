@@ -14,7 +14,7 @@ module npu_ss_regs_tb;
   logic [11:0] paddr = '0;
   logic [31:0] pwdata = '0, prdata;
   logic [3:0]  pstrb = '0;
-  logic cmd_valid, cmd_ready = 0, cpl_valid = 0, cpl_ready, ss_busy = 0, perf_wr, vec_err = 0;
+  logic cmd_valid, cmd_ready = 0, cpl_valid = 0, cpl_ready, ss_busy = 0, perf_wr, vec_err = 0, xcmd_en;
   npu_tile_cmd_t cmd;
   logic [7:0]  cpl_id = '0;
   logic [47:0] perf_busy = '0, perf_steps = '0;
@@ -28,16 +28,16 @@ module npu_ss_regs_tb;
   // ---------------- 參考模型 ----------------
   // 共用表頭 (docs/apb.md): 0x000 ID, 0x004 CFG0, 0x008 CFG1, 0x010 IRQ_STATUS, 0x014 IRQ_ENABLE; 0x00C / 0x018..0x03C 保留 (讀 0)
   localparam int A_ID = 'h000, A_CFG0 = 'h004, A_CFG1 = 'h008, A_IRQ_ST = 'h010, A_IRQ_EN = 'h014, A_HRSV = 'h00C,
-                 A_STATUS = 'h040,
+                 A_STATUS = 'h040, A_XCTL = 'h044,
                  A_CMD_CTL = 'h060, A_CMD_EXT = 'h064, A_CMD_A = 'h068, A_CMD_B = 'h06C, A_CMD_C = 'h070,
                  A_CMD_PUSH = 'h074, A_CPL_POP = 'h080, A_CPL_PEEK = 'h084, A_PERF_CTRL = 'h090,
                  A_PB_LO = 'h094, A_PB_HI = 'h098, A_PS_LO = 'h09C, A_PS_HI = 'h0A0;
-  int defined [20] = '{A_ID, A_CFG0, A_CFG1, A_STATUS, A_IRQ_ST, A_IRQ_EN, A_CMD_CTL, A_CMD_EXT, A_CMD_A, A_CMD_B,
+  int defined [21] = '{A_ID, A_CFG0, A_CFG1, A_STATUS, A_XCTL, A_IRQ_ST, A_IRQ_EN, A_CMD_CTL, A_CMD_EXT, A_CMD_A, A_CMD_B,
                        A_CMD_C, A_CMD_PUSH, A_CPL_POP, A_CPL_PEEK, A_PERF_CTRL, A_PB_LO, A_PB_HI, A_PS_LO, A_PS_HI, A_HRSV};
   logic [31:0] m_ctl, m_ext;
   logic [25:0] m_a, m_b, m_c;
   logic [3:0]  m_ien, m_sh;                               // m_sh: retention 影子 (只由 por_n 清除)
-  logic        m_ovf, m_berr, m_verr;
+  logic        m_ovf, m_berr, m_verr, m_xen;
   logic [15:0] m_shb, m_shs;
   npu_tile_cmd_t m_q [$];
 
@@ -65,6 +65,7 @@ module npu_ss_regs_tb;
                           ss_busy || m_q.size() != 0};
       A_IRQ_ST:   return {m_berr, 28'd0, m_verr, m_ovf, cpl_valid};
       A_IRQ_EN:   return {m_ien[3], 28'd0, m_ien[2:0]};
+      A_XCTL:     return {31'd0, m_xen};
       A_CMD_CTL:  return m_ctl;
       A_CMD_EXT:  return m_ext;
       A_CMD_A:    return {6'd0, m_a};
@@ -80,7 +81,7 @@ module npu_ss_regs_tb;
     endcase
   endfunction
   task automatic m_reset();
-    m_ctl = '0; m_ext = '0; m_a = '0; m_b = '0; m_c = '0; m_ien = '0; m_ovf = 0; m_berr = 0; m_verr = 0; m_shb = '0; m_shs = '0;
+    m_ctl = '0; m_ext = '0; m_a = '0; m_b = '0; m_c = '0; m_ien = '0; m_ovf = 0; m_berr = 0; m_verr = 0; m_xen = 0; m_shb = '0; m_shs = '0;
     m_q.delete();
   endtask
 
@@ -107,6 +108,7 @@ module npu_ss_regs_tb;
     if (cpl_ready !== (rd && a == A_CPL_POP)) err("cpl_ready");
     if (irq !== |({m_berr, m_verr, m_ovf, cpl_valid} & m_ien)) err("irq");
     if (perf_wr !== e_pwr) err("perf_wr");
+    if (xcmd_en !== m_xen) err("xcmd_en");
     if (!por_n) m_sh = '0;
     else if (ret_save) begin m_sh = o_ien; n_save++; end                // 影子在常開域: 域 reset 期間仍運作
     if (!rst_n) return;
@@ -131,6 +133,7 @@ module npu_ss_regs_tb;
     if (wr) case (a)
       A_CMD_CTL: m_ctl = mrg(m_ctl, pwdata, pstrb) & 32'hFFFF_FF3F;
       A_CMD_EXT: m_ext = mrg(m_ext, pwdata, pstrb);
+      A_XCTL:    if (pstrb[0]) m_xen = pwdata[0];
       A_CMD_A:   m_a = 26'(mrg({6'd0, m_a}, pwdata, pstrb));
       A_CMD_B:   m_b = 26'(mrg({6'd0, m_b}, pwdata, pstrb));
       A_CMD_C:   m_c = 26'(mrg({6'd0, m_c}, pwdata, pstrb));

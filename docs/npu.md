@@ -122,7 +122,8 @@ npu_core 加上命令前端與 DMA, 成為可以直接下命令的子系統 (由
 | `VEC` (op 4) | 執行 L2 line `a` 起的 `k` 個向量指令 (每 line 4 個; `docs/npu_vec.md`); k = 0 時只回報完成; 遇到非法指令時 `vec_err` 一拍 |
 | `KV` (op 5, v6.3.13) | paged KV cache 頁管理 (ALLOC / FREE / FREE_SEQ / SHARE) 與 MAP (區塊表 → 間接 DMA 的位址表); 欄位與結果見 `docs/npu_llm.md` |
 | `MOE` (op 6, v6.3.13) | 從 L2 的 top-k 結果產生 MoE gather 位址表、combine 表、各 expert 數量; 見 `docs/npu_llm.md` |
-| `NOP` (op 3; 保留的 op 7 同 NOP) | 只回報完成 |
+| `NOP` (op 3; `XCMD_CTL.EN = 0` 時的 op 7 同 NOP) | 只回報完成 |
+| `XCMD` (op 7, v6.3.18; 需 APB `XCMD_CTL.EN = 1`) | 讀 `a` 指向的 64 B 描述子 (w0[7:4] 版本須為 1), 執行 XGEMM / XDMA (docs/npu_next.md §1) |
 
 - **等待旗標 `wt`**: 先前所有命令完成 (結果已寫入, 完成已移入輸出暫存) 後才分派。沒有 `wt` 的命令可與先前的命令並行
   (例如 GEMM 執行時 DMA 載入下一批資料); 軟體須保證並行命令的 L2 / 外部區域不重疊, 否則設 `wt`。

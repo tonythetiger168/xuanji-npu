@@ -19,7 +19,7 @@ if [ -n "${SHARD:-}" ]; then
 fi
 M=build/npu_ss_mut_$CFG${SHARD:+_${SH_I}of${SH_N}}; rm -rf "$M"; mkdir -p "$M"
 echo "##### NPU subsystem mutation $CFG: N=$N NCU=$NCU NB=$NB${SHARD:+ (shard $SH_I / $SH_N)}"
-TILE=rtl/npu/orca_npu_ss.sv DMA=rtl/npu/npu_dma.sv ARB=rtl/npu/npu_l2_arb2.sv MC=rtl/npu/npu_dma_mc.sv RR=rtl/npu/npu_rr_lock.sv CORE=rtl/npu/npu_core.sv
+CU=rtl/npu/npu_gemm_cu.sv TILE=rtl/npu/orca_npu_ss.sv DMA=rtl/npu/npu_dma.sv ARB=rtl/npu/npu_l2_arb2.sv MC=rtl/npu/npu_dma_mc.sv RR=rtl/npu/npu_rr_lock.sv CORE=rtl/npu/npu_core.sv
 FP="rtl/fp/fp_add.sv rtl/fp/fp_mul.sv rtl/fp/fp_narrow.sv rtl/fp/fp_widen.sv rtl/fp/sfu.sv rtl/fp/fp_max.sv rtl/fp/fp_small_enc.sv rtl/fp/fp_small_dec.sv
     rtl/fp/fp_mx_scale.sv rtl/fp/fp_from_int.sv rtl/npu/npu_vec.sv dv/vec/npu_vec_sva.sv rtl/npu/npu_vec_eng.sv dv/vec/npu_vec_eng_sva.sv"
 surv=0; nk=0; nt=0; mi=0
@@ -34,13 +34,13 @@ s = open(f).read()
 if o not in s: sys.exit(1)
 open(out, 'w').write(s.replace(o, nw, 1))
 PY
-  local tile=$TILE dma=$DMA arb=$ARB mc=$MC rr=$RR core=$CORE
-  case $f in $TILE) tile=$M/$n.sv ;; $DMA) dma=$M/$n.sv ;; $ARB) arb=$M/$n.sv ;; $MC) mc=$M/$n.sv ;; $RR) rr=$M/$n.sv ;; $CORE) core=$M/$n.sv ;; esac
+  local tile=$TILE dma=$DMA arb=$ARB mc=$MC rr=$RR core=$CORE cu=$CU
+  case $f in $CU) cu=$M/$n.sv ;; $TILE) tile=$M/$n.sv ;; $DMA) dma=$M/$n.sv ;; $ARB) arb=$M/$n.sv ;; $MC) mc=$M/$n.sv ;; $RR) rr=$M/$n.sv ;; $CORE) core=$M/$n.sv ;; esac
   nt=$((nt + 1))
   verilator --binary --timing -j "${JOBS:-4}" --output-groups 64 --assert -Wno-fatal -Wno-lint -Wno-style \
     -GN=$N -GNCU=$NCU -GNB=$NB -GDEPTH=$DEPTH -GOUT=$TILE_OUT -GNDC=$NDC -GNXP=$NXP --Mdir "$M/$n.obj" -Irtl/common -Idv/npu -Irtl/fp \
     rtl/common/npu_pkg.sv rtl/common/clock_gate.sv rtl/npu/npu_pe_mac.sv rtl/npu/npu_mma.sv dv/npu/npu_mma_sva.sv $FP $arb dv/npu/npu_l2_arb2_sva.sv dv/npu/npu_rr_lock_sva.sv \
-    rtl/npu/npu_gemm_cu.sv dv/npu/npu_gemm_cu_sva.sv rtl/npu/npu_l2_xbar.sv dv/npu/npu_l2_xbar_sva.sv \
+    $cu dv/npu/npu_gemm_cu_sva.sv rtl/npu/npu_l2_xbar.sv dv/npu/npu_l2_xbar_sva.sv \
     $core dv/npu/npu_core_sva.sv $dma $rr $mc $tile rtl/npu/npu_kv_pager.sv rtl/npu/npu_moe_disp.sv rtl/npu/npu_llm_eng.sv dv/npu/npu_ss_sva.sv dv/npu/npu_ss_e2e_sva.sv dv/npu/npu_ss_tb.sv \
     --top-module npu_ss_tb > "$M/$n.build" 2>&1 || { echo "$n: BUILD FAIL"; rm -rf "$M/$n.obj"; surv=1; return; }
   timeout 1800 "$M/$n.obj/Vnpu_ss_tb" +seed=7 +batches=$NBT +no_big > "$M/$n.log" 2>&1
@@ -143,6 +143,16 @@ mut x_dma_nop    $TILE "(x_rdy && !x_gemm && !x_dma) ||" "(x_rdy && !x_gemm) ||"
 mut x_bad_nop    $TILE "(x_rdy && !x_gemm && !x_dma) ||" "1'b0 ||"                                              # 不合法描述子卡住
 mut x_dma_lim    $TILE "x_nt <= 48'd65535 &&" "1'b1 &&"                                                         # 超過 65535 line 仍執行
 mut x_tr_chk     $TILE "(x_n1 % 16'(N)) == '0" "1'b1"                                                           # 轉置列數不是 N 的倍數仍執行
+mut ss_cv_s2     $CU "assign cv_vec[j] = s2_r ? wsh[16 * j +: 8] : wsh[8 * j +: 8];" "assign cv_vec[j] = wsh[8 * j +: 8];"   # 子系統層級的一般卷積 (v6.3.18): 步距 2 取錯 byte
+mut ss_cv_rp     $CU "else begin khc <= khc + 1'b1; xa <= xa + 32'(rp_r); end" "else begin khc <= khc + 1'b1; xa <= xa; end"   # kh 換列不加列距
+mut ss_cv_row    $CU "if (cv_wrap) rowb <= rowb + 32'(cv_rs);" "if (cv_wrap) rowb <= rowb;"                    # 換輸出列不加 S·列距
+mut ss_cv_tx     $CU "tb + (s2_r ? 32'(2 * N) : 32'(N));" "tb + 32'(N);"                                        # 同列下一個 tile 的起點不乘 S
+mut x_en_off     $TILE "  wire  h_x    = head.op == NPU_OP_XCMD && x_en;" "  wire  h_x    = head.op == NPU_OP_XCMD;"   # XCMD_CTL.EN = 0 仍讀描述子 (v6.3.18)
+mut x_en_nop     $TILE "(head.op == NPU_OP_XCMD && !x_en) ||" "1'b0 ||"                                           # EN = 0 的 op 7 不完成
+mut x_en_samp    $TILE "      if (x_st == X_IDLE) x_en <= xcmd_en;" "      x_en <= xcmd_en;"                    # 讀描述子中途跟著改 (SVA a_x_en_hold)
+mut x_ver_chk    $TILE "  wire        x_ver = xd[7:4] == NPU_XD_VER || xd[7:4] == NPU_XD_VER2;" "  wire        x_ver = 1'b1;"   # 描述子版本不檢查
+mut x_ver2_no    $TILE "  wire        x_ver = xd[7:4] == NPU_XD_VER || xd[7:4] == NPU_XD_VER2;" "  wire        x_ver = xd[7:4] == NPU_XD_VER;"   # 版本 2 當成不合法
+[ $N -ge 8 ] && mut x_v1_of $TILE "  wire        x_v2 = xd[7:4] == NPU_XD_VER2;" "  wire        x_v2 = 1'b1;"   # 版本 1 也解讀輸出格式 (保留位元)
 mut x_cv_ok      $TILE "(!xd[15] || x_cv_ok)" "1'b1"                                                            # 不合法的卷積參數仍執行
 mut x_nt         $TILE ".cmd_nt(h_x ? xd[160 +: 16] : 16'd0)" ".cmd_nt(16'd0)"                                  # XGEMM tile 數未傳
 mut x_k          $TILE "wire [15:0] x_k  = xd[31:16];" "wire [15:0] x_k  = xd[30:15];"                          # K 欄位位置錯

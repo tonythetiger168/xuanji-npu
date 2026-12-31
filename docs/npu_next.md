@@ -14,19 +14,29 @@
 
 ## 1. XCMD 描述子 (op 7)
 
-命令欄位: `op = 7`, `wt`、`id` 照舊, `a` = 描述子 line。其他欄位忽略。原本 op 7 當 NOP, 舊軟體不會送 op 7。
+命令欄位: `op = 7`, `wt`、`id` 照舊, `a` = 描述子 line。其他欄位忽略。
+
+**相容 (版本把關)**: v6.3.17 以前 op 7 是保留命令 (當 NOP), 舊軟體可能拿它當 fence。所以:
+
+- APB 暫存器 `XCMD_CTL` (位元組位址 0x044, RW, 重置 0): bit 0 `EN`。`EN = 0` 時 op 7 照舊只回報完成, 不讀描述子;
+  `EN = 1` 時 op 7 才是 XCMD。`EN` 在前端沒有讀描述子時取樣 (讀描述子中途改不影響該命令); 驅動程式應在 NPU 閒置時設定。
+- 描述子 w0[7:4] = 版本, 本版須為 1 (`NPU_XD_VER`); 版本不符 → 當 NOP 完成。保留位元 (含 w12–w15) 在版本 1 須為 0,
+  之後的新欄位以新的版本號啟用, 舊描述子不會被解讀成新格式。**版本 2** (`NPU_XD_VER2`, v6.3.19) = 版本 1 + XGEMM 的
+  輸出格式 (w12[2:0] / w13); 版本 1 的 w12 / w13 是保留位元, 硬體不解讀 (照舊寫 INT32 / FP32)。XDMA 兩個版本相同。
+- 編譯器 / 驅動程式: 用 XCMD 的程式要先寫 `XCMD_CTL.EN = 1`, 描述子 w0 寫 `{版本 1, xop}` (XGEMM = 0x10, XDMA = 0x11)。
+  只用舊命令 (op 0–6) 的程式不受影響。
 
 前端 (`orca_npu_ss`) 分派 XCMD 時經 host L2 埠 (與 VEC / DMA / LLM 引擎同一個仲裁) 讀一個 line, 依 `xop` 轉成內部命令送到
 npu_core (XGEMM) 或 DMA (XDMA)。完成照舊回報命令的 `id`。描述子讀取約 1 次 L2 讀取延遲; 長命令 (多 tile、3D) 可攤平。
 `wt` 規則不變: 描述子本身與命令的 A / B / C / DMA 區域同樣要與在途命令不重疊。
 
-描述子以 32 bit word w0..w15 表示 (小端, w0 = byte 0..3)。未列出的位元與 word 須為 0 (保留)。未知 `xop` → 當 NOP 完成。
+描述子以 32 bit word w0..w15 表示 (小端, w0 = byte 0..3)。未列出的位元與 word 須為 0 (保留)。未知 `xop` 或版本不符 → 當 NOP 完成。
 
 ### 1.1 XGEMM (`xop = 0`)
 
 | word | 位元 | 欄位 |
 |---|---|---|
-| w0 | [7:0] | xop = 0 |
+| w0 | [3:0] / [7:4] | xop = 0 / 版本 = 1 (w0[7:0] = 0x10) 或 2 (0x20, 用 w12 / w13 的輸出格式) |
 | | [8] / [9] | sa / sb (同 GEMM; 浮點時選 E5M2) |
 | | [10] | acc: C += A × B |
 | | [11] | mx: MX 區塊比例 (比例 line = w4) |
@@ -39,7 +49,7 @@ npu_core (XGEMM) 或 DMA (XDMA)。完成照舊回報命令的 `id`。描述子�
 | w6 | [25:0] | bts: 第 t 個 tile 的 B = w2 + t × bts (cv = 0 時) |
 | w7 | [25:0] | cts: 第 t 個 tile 的 C = w3 + t × cts |
 | w8..w11 | | 卷積參數 (§3), cv = 0 時忽略 |
-| w12 | [1:0] | of: 輸出格式 (v6.3.19, 訓練 N2): 0 = 照舊 (INT32 / FP32); 1 = BF16 byte-planar; 2 = FP8 E4M3; 3 = FP8 E5M2 |
+| w12 | [1:0] | of: 輸出格式 (v6.3.19, 訓練 N2, 只在版本 2): 0 = 照舊 (INT32 / FP32); 1 = BF16 byte-planar; 2 = FP8 E4M3; 3 = FP8 E5M2 |
 | | [2] | ot: 輸出版面 (of ≠ 0 時): 0 = GEMM 的 B 版面 (列優先), 1 = A 版面 (轉置) |
 | | [31:3] | 保留 |
 | w13 | [25:0] | os: FP8 輸出的 E8M0 比例 line (of = 2 / 3 時) |
@@ -47,7 +57,7 @@ npu_core (XGEMM) 或 DMA (XDMA)。完成照舊回報命令的 `id`。描述子�
 語意: 對 t = 0..nt−1, C_t (op)= A × B_t。A 對所有 tile 相同。MX 比例 line 對所有 tile 相同 (sb 因 tile 而異的情況須拆命令)。
 完成在最後一個 tile 的 C 全部寫回後回報一次。
 
-**輸出格式 (w12 / w13, v6.3.19, 訓練 N2)**: of ≠ 0 時 CU 寫回前把每個元素轉成窄格式, 讓 GEMM 的結果直接當下一個 GEMM 的輸入
+**輸出格式 (w12 / w13, v6.3.19, 訓練 N2, 描述子版本 2)**: of ≠ 0 時 CU 寫回前把每個元素轉成窄格式, 讓 GEMM 的結果直接當下一個 GEMM 的輸入
 (訓練的前向 / 反向傳遞不必經向量引擎轉換)。
 
 - 轉換前的值 = of = 0 時本來要寫回的 FP32 (整數命令先 INT32 → FP32 (RNE), MX 時已乘上比例)。
@@ -68,7 +78,7 @@ npu_core (XGEMM) 或 DMA (XDMA)。完成照舊回報命令的 `id`。描述子�
 
 | word | 位元 | 欄位 |
 |---|---|---|
-| w0 | [7:0] | xop = 1 |
+| w0 | [3:0] / [7:4] | xop = 1 / 版本 = 1 (w0[7:0] = 0x11) |
 | | [8] | st: 0 = LD (外部 → L2), 1 = ST (L2 → 外部) |
 | | [10:9] | fmt: 載入時解碼 (同 DMA_LD b[17:16]; ST 忽略) |
 | | [11] | tr: 轉置 (§4) |
@@ -223,7 +233,7 @@ subsystem CRV: 隨機 N 的倍數列數、n0、es1、LD 後以一般 GEMM 驗證
 
 | 項目 | 內容 |
 |---|---|
-| 刺激 | `npu_gemm_cu_tb` (N = 8 / 16 / 32): 約 1/3 命令 of = 1..3、版面隨機, 與整數 / MX / FP8 / BF16 / 多 tile / spm / 卷積並用; cmd_acc 隨機 (應被忽略); FP8 比例多依每列 / 每欄最大值選 (落在可表示範圍), 偶爾隨機 / 0xFF; N = 4 時 cmd_of 隨機 (應被忽略)。`npu_core_tb`: 約 1/4 命令。`npu_ss_tb`: 描述子 w12 / w13 隨機 (含 acc = 1 / N = 4 → NOP), 輸出比例 line 有時與 MX 比例 line 相同 |
+| 刺激 | `npu_gemm_cu_tb` (N = 8 / 16 / 32): 約 1/3 命令 of = 1..3、版面隨機, 與整數 / MX / FP8 / BF16 / 多 tile / spm / 卷積並用; cmd_acc 隨機 (應被忽略); FP8 比例多依每列 / 每欄最大值選 (落在可表示範圍), 偶爾隨機 / 0xFF; N = 4 時 cmd_of 隨機 (應被忽略)。`npu_core_tb`: 約 1/4 命令。`npu_ss_tb`: 描述子 w12 / w13 隨機 (含 acc = 1 / N = 4 → NOP), 輸出比例 line 有時與 MX 比例 line 相同; of ≠ 0 的描述子約 80% 用版本 2, 其餘版本 1 (w12 / w13 非 0 必須被忽略, 照 INT32 / FP32 寫回); N ≥ 8 時兩種都必須出現 (n_xof / n_xv1r), mutant x_v1_of / x_ver2_no |
 | 參考 | `dv/npu/npu_of_ref.svh`: BF16 依定義, FP8 以實數 (double) 找最近的碼 (平手取偶數碼) 再飽和 — 與 RTL 的位元運算獨立; 寫回只能落在輸出佔的 line |
 | SVA | W_SO 只在 FP8、W_OB 只在 of ≠ 0; of ≠ 0 時 W_WR 不發 L2 寫入、不累加; 輸出比例在第一個 npu_mma 輸出前讀到且只讀一次; t_end / done 在 W_OB 的最後一個 line 之後 |
 | cover / covergroup | MX 比例後接輸出比例、W_SO 等 grant / 與取線重疊、W_OB 等 grant / 同拍接下一個 tile / 與餵入重疊; of × 版面、of × 來源 (INT32 / FP / MX / MXFP) |
@@ -249,7 +259,8 @@ subsystem CRV: 隨機 N 的倍數列數、n0、es1、LD 後以一般 GEMM 驗證
 | SVA | k 步帳 (緩衝項 + 未產生的項 = 剩餘要餵的項; 未產生 = 未讀視窗涵蓋 + 位移器內); 非卷積命令時視窗邏輯不動作; 產生不超過緩衝; 視窗 line 讀取次數 = 跨 line 數; tile 最後一步時視窗全部用完; 讀取位址 = 視窗 line |
 | cover / covergroup | 視窗跨 1 / 2 / 3 line、視窗之間無空拍、緩衝滿時視窗等待、K 截斷、換輸出列 / 不換、與 spm 並用、共用埠上 A 與視窗搶讀、tile 最後一項不滿; covergroup: 跨 line 數、S × Kw |
 | mutant | 步距 2 取錯 byte、kh 換列不加列距、換通道不加通道距、換輸出列不加 S·列距、跨 line 數少算、位移器不右移、K 截斷不處理 |
-| subsystem | `npu_ss_tb` 的 XCMD 產生器加入 cv = 1 (參數不合法 → NOP) |
+| subsystem | `npu_ss_tb` 的 XCMD 產生器: 一般卷積 (Kh / Kw 1..7、偏向 3×3 與 7×7、S = 1 / 2、多通道、ntx 1..nt 含換輸出列、起始 byte 偶爾 56..63、約 1/8 的 K 不是 Kh·Kw 的倍數) 經描述子 → npu_core → CU → 多 tile 寫回, 參考模型以純量 CHW 公式 (`cv_b`) 逐元素取 B, 與 CU TB 的參考分開寫; 每次 run 至少要有一個 (定向批次保證); 另有 GEMM 等價的 1×1 卷積與不合法參數 (→ NOP); 子系統 mutant: 步距 2 取錯 byte、kh 換列不加列距、換輸出列不加 S·列距、同列下一個 tile 起點不乘 S |
+| 相容 | `XCMD_CTL.EN = 0` 的批次 (約 1/10): op 7 照舊當 NOP, 不讀描述子; 讀描述子中途把 EN 拉低一拍不影響該命令; 描述子版本不符 → NOP; SVA a_x_off / a_x_en_hold, cover c_x_legacy; mutant x_en_off / x_en_nop / x_en_samp / x_ver_chk 與 APB 暫存器的 xen_* |
 
 ### 6.3 3D DMA 與轉置 DMA (XDMA)
 
@@ -279,7 +290,7 @@ subsystem CRV: 隨機 N 的倍數列數、n0、es1、LD 後以一般 GEMM 驗證
 
 測試程式 (Tony 2026-12-30 同意, 依序): (1) 小 INT8 全連接層 (只用既有命令); (2) 小 CNN (卷積 + spm); (3) 小 transformer block,
 INT4 權重 (轉置 / 3D DMA、多 tile); (4) 一個完整的小模型端到端推理; (5) 一個小的訓練步 (前向、反向、權重更新)。
-編譯器提供: 128-bit 命令流、op 7 描述子、外部記憶體初始映像、每個命令 id 的期望輸出 (位址 + bytes)。
+編譯器提供: 140-bit 命令流 (`npu_tile_cmd_t`, `$bits` = 140; cmds.hex 每行 35 個十六進位數字)、op 7 描述子、外部記憶體初始映像、每個命令 id 的期望輸出 (位址 + bytes)。
 
 **訓練步在 v6.3 的現況** (2026-12-30 對照 RTL):
 
