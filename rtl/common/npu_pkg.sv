@@ -129,8 +129,10 @@ package npu_pkg;
     NPU_OP_XCMD   = 3'd7    // v6.3.18: 描述子命令, a = 描述子的 L2 line (64 B; 格式見 docs/npu_next.md §1)
   } npu_op_e;
   // v6.3.18 XCMD 描述子的 xop (w0[7:0])
-  localparam logic [7:0] NPU_XOP_GEMM = 8'd0;    // XGEMM: 多 tile GEMM (+ scratchpad)
-  localparam logic [7:0] NPU_XOP_DMA  = 8'd1;    // XDMA: 3D / 轉置 DMA
+  // 描述子 w0[3:0] = xop, w0[7:4] = 描述子版本 (須為 NPU_XD_VER, 否則 NOP); XCMD 另需 APB XCMD_CTL.EN = 1 (否則 op 7 = 舊的 NOP)
+  localparam logic [3:0] NPU_XOP_GEMM = 4'd0;    // XGEMM: 多 tile GEMM (+ scratchpad)
+  localparam logic [3:0] NPU_XOP_DMA  = 4'd1;    // XDMA: 3D / 轉置 DMA
+  localparam logic [3:0] NPU_XD_VER   = 4'd1;    // 描述子版本 1 (v6.3.18; 保留位元須為 0, 新欄位以新版本號啟用)
   // v6.3.18 XDMA 的擴充欄位 (orca_npu_ss 從描述子解出, 經 npu_dma_mc 送到 npu_dma; x = 0 時為舊的 DMA_LD / DMA_ST)
   typedef struct packed {
     logic        x;         // 1: XDMA (3D 位址; cmd_cols = n0)

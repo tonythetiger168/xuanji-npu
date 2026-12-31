@@ -154,7 +154,7 @@ module npu_ss_sva #(parameter int QD = 8, parameter int NCU = 4, parameter int N
   input logic d_rd_req, d_wr_req, v_rd_req, v_wr_req, h_rd_req, h_rd_gnt, h_wr_req, m_rd_req, m_wr_req, m_rd_rvalid,
   input logic vec_err,
   input logic [1:0] x_st,
-  input logic x_rdy, x_gemm, x_dma, x_rd_gnt
+  input logic x_rdy, x_gemm, x_dma, x_rd_gnt, x_en
 );
   default clocking cb @(posedge clk); endclocking
   default disable iff (!rst_n);
@@ -176,15 +176,19 @@ module npu_ss_sva #(parameter int QD = 8, parameter int NCU = 4, parameter int N
                                   (head_op inside {3'd5, 3'd6} && !llm_cv && !l_busy)) |-> q_pop);
   // XCMD (v6.3.18): 描述子只為隊首的 XCMD 讀取, 請求保持到 grant; 描述子到齊才分派; XGEMM → npu_core, XDMA → DMA;
   // 未知 xop / K = 0 / 卷積 / 不合法的 XDMA → NOP
-  a_x_rd:       assert property (x_st == 2'd1 |-> q_hv && head_op == 3'd7);
+  a_x_rd:       assert property (x_st == 2'd1 |-> q_hv && head_op == 3'd7 && x_en);
+  // XCMD_CTL.EN = 0: op 7 是舊的保留命令 → NOP, 不讀描述子; EN 只在 x_st = 0 時改變 (讀描述子中途不受影響)
+  a_x_off:      assert property (q_hv && head_op == 3'd7 && !x_en |-> h_nop && x_st == 2'd0);
+  a_x_en_hold:  assert property (x_st != 2'd0 |=> $stable(x_en));
+  c_x_legacy:   cover property (q_pop && head_op == 3'd7 && !x_en);
   a_x_hold:     assert property (x_st == 2'd1 && !x_rd_gnt |=> x_st == 2'd1);
-  a_x_rdy:      assert property (x_rdy == (q_hv && head_op == 3'd7 && x_st == 2'd2));
-  a_x_disp:     assert property (q_pop && head_op == 3'd7 |-> x_rdy);
+  a_x_rdy:      assert property (x_rdy == (q_hv && head_op == 3'd7 && x_en && x_st == 2'd2));
+  a_x_disp:     assert property (q_pop && head_op == 3'd7 && x_en |-> x_rdy);
   a_x_nop:      assert property (x_rdy && !x_gemm && !x_dma |-> h_nop);
   a_x_excl:     assert property (!(x_gemm && x_dma));
   a_x_dma:      assert property (g_dma && head_op == 3'd7 |-> x_dma);
   a_x_core:     assert property (g_core && head_op == 3'd7 |-> x_gemm);
-  a_x_go:       assert property (x_st == 2'd0 && q_hv && head_op == 3'd7 && go |=> x_st == 2'd1);
+  a_x_go:       assert property (x_st == 2'd0 && q_hv && head_op == 3'd7 && x_en && go |=> x_st == 2'd1);
   a_llm_op:     assert property (q_hv && head_op inside {3'd5, 3'd6} |-> !h_nop);   // KV / MOE 送 LLM 引擎 (k = 0 也是)
   a_llm_disp:   assert property (g_llm |-> head_op inside {3'd5, 3'd6} && !llm_cv && !l_busy);
   a_llm_slot:   assert property (l_done |-> !llm_cv);
@@ -286,7 +290,7 @@ bind orca_npu_ss npu_ss_sva #(.QD(QD), .NCU(NCU), .NDC(NDC)) u_sva (
   .llm_cv, .l_busy, .l_done, .l_rd_req, .l_wr_req,
   .src_v, .sel, .d_rd_req, .d_wr_req, .v_rd_req, .v_wr_req, .h_rd_req, .h_rd_gnt, .h_wr_req,
   .m_rd_req(|m_rd_req), .m_wr_req(|m_wr_req), .m_rd_rvalid(|m_rd_rvalid), .vec_err,   // 外部埠: 任一組 (NXP > 1)
-  .x_st, .x_rdy, .x_gemm, .x_dma, .x_rd_gnt);
+  .x_st, .x_rdy, .x_gemm, .x_dma, .x_rd_gnt, .x_en);
 
 // v6.3.13 多通道 DMA: 每個通道的時脈閘控安全 + 通道使用的 coverage
 module npu_dma_mc_sva #(parameter int NDC = 2, parameter int NP = 1) (
