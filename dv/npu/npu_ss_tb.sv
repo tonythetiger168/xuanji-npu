@@ -806,7 +806,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       d[64 +: 32] = eb;
       d[32 +: 26] = pick_l2(n2 * n1 * (n0 * m + 12) + 16);
     end
-    if (x_tog) d[7:4] = NPU_XD_VER + 4'(ur(1, 15));      // x_tog: 版本不符 → 不論 EN 都是 NOP
+    if (x_tog) begin d[7:4] = NPU_XD_VER + 4'(ur(1, 15)); d[3:0] = 4'(ur(0, 15)); end   // x_tog: 版本不符 (xop 任意) → 不論 EN 都是 NOP
     pl = pick_l2(1);
     // 約 30%: 描述子在產生時以後門放進 L2 (批次開始前寫入; 該 line 不得被本批次先前的命令讀寫), 不需要 DMA_LD,
     // 所以 XCMD 可以不等待 (wt = 0)

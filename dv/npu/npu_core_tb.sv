@@ -28,6 +28,8 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
   localparam int KCAP = ((SLOT - CL - 2) / 2) * SPL;     // slot 能容納的最大 K
   localparam int KMAX = (KCAP > 2000) ? 2000 : KCAP;
   localparam int LB = $clog2(LINES);
+  localparam int KOV = 32 * N * SPL + 8 * SPL;                 // scratchpad 容量 (32·N line) 之上的 K
+  localparam bit SPM_OVER = (2 * ((KOV + SPL - 1) / SPL) + 3 * (CL + 1) + 1 <= 2 * SLOT) && NSLOT >= 4;
 
   logic clk = 1'b0, rst_n = 1'b0, test_en = 1'b0;
   logic cmd_valid = 1'b0, cmd_ready, cmd_a_signed = 1'b0, cmd_b_signed = 1'b0, cmd_acc = 1'b0, cmd_mx = 1'b0, cmd_fp = 1'b0, cmd_bf = 1'b0;
@@ -135,7 +137,13 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
     int s, al = (k + SPL - 1) / SPL, mode = ur(0, 2), off;
     logic [7:0] A [][], B [][];
     logic [511:0] ln, sl;
-    do begin s = ns * ur(0, NSLOT / ns - 1); if (slot_busy[s]) @(posedge clk); end while (slot_busy[s]);
+    do begin
+      bit bz = 0;
+      s = ns * ur(0, NSLOT / ns - 1);
+      for (int i = 0; i < ns; i++) bz |= slot_busy[s + i];   // ns 個連續 slot 都要空
+      if (!bz) break;
+      @(posedge clk);
+    end while (1);
     for (int i = 0; i < ns; i++) slot_busy[s + i] = 1;
     r.ns = ns;
     r.nt = (!perf_mode && ur(0, 3) == 0 && 2 * al + 3 * (CL + 1) + 1 <= ns * SLOT) ? ur(2, 3) : 1;
@@ -253,6 +261,9 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
       for (int b = 0; b < nb; b++) begin
         rec_t x; logic [7:0] id;
         int k = (ur(0, 5) == 0) ? 1 : (ur(0, 4) == 0) ? ur(KMAX / 2, KMAX) : ur(1, 4 * SPL);
+        if (b == 0 && SPM_OVER && ur(0, 2) == 0) begin           // A 超過 scratchpad 容量 (K > 2048): 佔 2 個 slot, 要求 spm, CU 必須改從 L2 讀 A
+          prepare(ur(32 * N * SPL + 1, 32 * N * SPL + 8 * SPL), x, id, 2); x.spm = 1'b1;
+        end else
         prepare(k, x, id); r.push_back(x); ids.push_back(id);
       end
       foreach (r[b]) issue(r[b], ids[b]);
@@ -417,10 +428,13 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
   longint ls_cyc = 0, all_cyc = 0;
   always @(posedge clk) if (rst_n) begin ls_cyc += $countones(dut.l2_ls); all_cyc++; end
   // 分派到 CU 0 的命令: scratchpad 旗標要傳到 CU (A 放得下時 u_spm = spm)。結果不受影響 (效能功能), 所以直接檢查
-  bit spm_chk = 0, spm_exp;
+  bit spm_chk = 0, spm_exp, spm_req = 0;
+  int unsigned n_spm_over = 0;                 // CU0 收到 spm = 1 但 A 超過容量的命令數
   always @(posedge clk) if (rst_n) begin
     if (spm_chk && dut.g_cu[0].u_cu.u_spm !== spm_exp) begin $display("ERROR: CU0 scratchpad flag %b != %b", dut.g_cu[0].u_cu.u_spm, spm_exp); n_err++; end
+    if (spm_chk && spm_exp == 1'b0 && dut.g_cu[0].u_cu.u_spm === 1'b0 && spm_req) n_spm_over++;
     spm_chk <= dut.cu_v[0] && dut.cu_ready[0];
+    spm_req <= dut.head.spm;
     spm_exp <= dut.head.spm && ((32'(dut.head.k) + SPL - 1) / SPL <= 32 * N);
   end else spm_chk <= 0;
   task automatic perf_run();
@@ -484,6 +498,8 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
     $display("NPUCORE: N=%0d NCU=%0d NB=%0d seed=%0d issued=%0d completed=%0d resets=%0d max_q=%0d host_cu_overlap=%0d errors=%0d",
              N, NCU, NB, seed, n_issued, n_ok, n_rst, max_q, n_ovl, n_err);
     $display("NPUCORE_LS: cycles=%0d bank light-sleep ratio=%0.1f%%", all_cyc, 100.0 * real'(ls_cyc) / (real'(all_cyc) * NB));
+    $display("NPUCORE: scratchpad requested but A over capacity at CU0: %0d", n_spm_over);
+    if (SPM_OVER && !perf_mode && n_issued >= 200 && n_spm_over == 0) begin $display("ERROR: scratchpad over-capacity case not exercised"); n_err++; end
     if (n_err == 0) $display("TB PASS"); else $display("TB FAIL");
     $finish;
   end
