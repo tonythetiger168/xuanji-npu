@@ -19,7 +19,9 @@
 **相容 (版本把關)**: v6.3.17 以前 op 7 是保留命令 (當 NOP), 舊軟體可能拿它當 fence。所以:
 
 - APB 暫存器 `XCMD_CTL` (位元組位址 0x044, RW, 重置 0): bit 0 `EN`。`EN = 0` 時 op 7 照舊只回報完成, 不讀描述子;
-  `EN = 1` 時 op 7 才是 XCMD。`EN` 在前端沒有讀描述子時取樣 (讀描述子中途改不影響該命令); 驅動程式應在 NPU 閒置時設定。
+  `EN = 1` 時 op 7 才是 XCMD。每個 op 7 在佇列頭、前端閒置 (X_IDLE) 的那一拍依當時的 `EN` 決定是 XCMD 還是 NOP,
+  決定後到出隊都不變 (讀描述子中途改不影響該命令)。前一個 XCMD 執行中改 `EN`, 已排隊的下一個 op 7 依新值決定,
+  不會先送出描述子讀取再變 NOP。驅動程式仍建議在 NPU 閒置時設定; 忙碌中切換只影響「哪些 op 7 是 XCMD」, 每個命令仍恰好完成一次。
 - 描述子 w0[7:4] = 版本, 本版須為 1 (`NPU_XD_VER`); 版本不符 → 當 NOP 完成。保留位元 (含 w12–w15) 在版本 1 須為 0,
   之後的新欄位 (例如訓練 N2 的輸出格式) 以新的版本號啟用, 舊描述子不會被解讀成新格式。
 - 編譯器 / 驅動程式: 用 XCMD 的程式要先寫 `XCMD_CTL.EN = 1`, 描述子 w0 寫 `{版本 1, xop}` (XGEMM = 0x10, XDMA = 0x11)。
@@ -214,7 +216,7 @@ subsystem CRV: 隨機 N 的倍數列數、n0、es1、LD 後以一般 GEMM 驗證
 | cover / covergroup | 視窗跨 1 / 2 / 3 line、視窗之間無空拍、緩衝滿時視窗等待、K 截斷、換輸出列 / 不換、與 spm 並用、共用埠上 A 與視窗搶讀、tile 最後一項不滿; covergroup: 跨 line 數、S × Kw |
 | mutant | 步距 2 取錯 byte、kh 換列不加列距、換通道不加通道距、換輸出列不加 S·列距、跨 line 數少算、位移器不右移、K 截斷不處理 |
 | subsystem | `npu_ss_tb` 的 XCMD 產生器: 一般卷積 (Kh / Kw 1..7、偏向 3×3 與 7×7、S = 1 / 2、多通道、ntx 1..nt 含換輸出列、起始 byte 偶爾 56..63、約 1/8 的 K 不是 Kh·Kw 的倍數) 經描述子 → npu_core → CU → 多 tile 寫回, 參考模型以純量 CHW 公式 (`cv_b`) 逐元素取 B, 與 CU TB 的參考分開寫; 每次 run 至少要有一個 (定向批次保證); 另有 GEMM 等價的 1×1 卷積與不合法參數 (→ NOP); 子系統 mutant: 步距 2 取錯 byte、kh 換列不加列距、換輸出列不加 S·列距、同列下一個 tile 起點不乘 S |
-| 相容 | `XCMD_CTL.EN = 0` 的批次 (約 1/10): op 7 照舊當 NOP, 不讀描述子; 讀描述子中途把 EN 拉低一拍不影響該命令; 描述子版本不符 → NOP; SVA a_x_off / a_x_en_hold, cover c_x_legacy; mutant x_en_off / x_en_nop / x_en_samp / x_ver_chk 與 APB 暫存器的 xen_* |
+| 相容 | `XCMD_CTL.EN = 0` 的批次 (約 1/10): op 7 照舊當 NOP, 不讀描述子; 讀描述子中途把 EN 拉低一拍不影響該命令; EN 每拍隨機切換的批次 (描述子都版本不符, 兩種模式都沒有資料效果; 前一個 XCMD 執行中關 EN、下一個 op 7 已排隊, 每次執行要求命中 > 0); 描述子版本不符 → NOP; SVA a_x_rd / a_x_off / a_x_en_hold, formal 斷言 (前端離開 X_IDLE 期間佇列頭一直是啟用中的 XCMD), cover c_x_legacy; mutant x_en_off / x_en_nop / x_en_samp / x_en_idle / x_ver_chk 與 APB 暫存器的 xen_* |
 
 ### 6.3 3D DMA 與轉置 DMA (XDMA)
 

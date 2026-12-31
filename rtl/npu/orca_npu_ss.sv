@@ -110,7 +110,10 @@ module orca_npu_ss
   xst_t x_st;
   logic [511:0] xd;
   logic         x_rd_gnt;
-  logic x_en;                           // xcmd_en 只在 x_st = X_IDLE 時取樣 (讀描述子中途改設定不影響這個命令)
+  // XCMD_CTL.EN: X_IDLE 時直接用 xcmd_en 判斷佇列頭的 op 7, 離開 X_IDLE 的同一拍存進 x_en_r, 之後到命令出隊都用存下的值
+  // (讀描述子中途改設定不影響這個命令; 前一個 XCMD 執行中關掉 EN, 已排隊的下一個 op 7 依新值當 NOP, 不會先送出描述子讀取)
+  logic x_en_r;
+  wire  x_en   = (x_st == X_IDLE) ? xcmd_en : x_en_r;
   wire  h_x    = head.op == NPU_OP_XCMD && x_en;
   wire  x_rdy  = h_x && x_st == X_RDY;
   wire [3:0]  x_op = xd[3:0];
@@ -145,9 +148,9 @@ module orca_npu_ss
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      x_st <= X_IDLE; xd <= '0; x_en <= 1'b0;
+      x_st <= X_IDLE; xd <= '0; x_en_r <= 1'b0;
     end else begin
-      if (x_st == X_IDLE) x_en <= xcmd_en;
+      if (x_st == X_IDLE) x_en_r <= xcmd_en;
       unique case (x_st)
         X_IDLE: if (go && h_x) x_st <= X_RD;
         X_RD:   if (x_rd_gnt) begin xd <= h_rd_data; x_st <= X_RDY; end   // 描述子只在 grant 拍載入
@@ -379,6 +382,7 @@ module orca_npu_ss
   always @(*) if (rst_n) begin
     assert (f_core_pend <= 8'(CCAP) && f_dma_pend <= 8'(NDC));
     assert (q_cnt <= (QW+1)'(QD));
+    assert (q_wr == q_rd + q_cnt[QW-1:0]);                       // 佇列指標與計數一致 (歸納用)
     assert (cmd_ready == (q_cnt != (QW+1)'(QD)));
     assert (8'(f_acc - f_disp) == 8'(q_cnt));
     assert (8'(f_disp - f_load) == 8'(oc));
@@ -396,6 +400,7 @@ module orca_npu_ss
     if (g_vec) assert (head.k != '0);
     if (x_rdy && !x_gemm && !x_dma) assert (h_nop);             // XCMD: 未知 xop / K = 0 / 不合法的卷積 / 不合法的 XDMA → NOP
     if (q_pop && h_x) assert (x_st == X_RDY);                   // XCMD 只在描述子讀到後分派
+    if (x_st != X_IDLE) assert (q_hv && head.op == NPU_OP_XCMD && x_en_r);   // 讀描述子 / 等分派期間, 佇列頭一直是啟用中的 XCMD (EN 切換不會讓它變 NOP)
     if (g_llm) assert (!h_nop);
     if (q_pop && head.wt) assert (oc == '0);
     if (g_core) assert ((h_x ? x_k : head.k) != '0);             // XGEMM 的 K 在描述子

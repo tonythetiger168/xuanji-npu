@@ -168,7 +168,7 @@ module npu_ss_sva #(parameter int QD = 8, parameter int NCU = 4, parameter int N
   a_x_rd:       assert property (x_st == 2'd1 |-> q_hv && head_op == 3'd7 && x_en);
   // XCMD_CTL.EN = 0: op 7 是舊的保留命令 → NOP, 不讀描述子; EN 只在 x_st = 0 時改變 (讀描述子中途不受影響)
   a_x_off:      assert property (q_hv && head_op == 3'd7 && !x_en |-> h_nop && x_st == 2'd0);
-  a_x_en_hold:  assert property (x_st != 2'd0 |=> $stable(x_en));
+  a_x_en_hold:  assert property (x_st != 2'd0 |=> x_st == 2'd0 || $stable(x_en));
   c_x_legacy:   cover property (q_pop && head_op == 3'd7 && !x_en);
   a_x_hold:     assert property (x_st == 2'd1 && !x_rd_gnt |=> x_st == 2'd1);
   a_x_rdy:      assert property (x_rdy == (q_hv && head_op == 3'd7 && x_en && x_st == 2'd2));
