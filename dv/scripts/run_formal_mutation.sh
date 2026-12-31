@@ -6,7 +6,7 @@ set -uo pipefail
 cd "$(dirname "$0")/../.."
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 M=build/formal_mut; rm -rf $M; mkdir -p $M
-nk=0; nt=0; surv=0
+nk=0; nt=0; surv=0; nu=0
 mut() {   # block rtl name old new
   local b=$1 f=$2 n=$1.$3                 # 名稱加區塊前綴 (不同區塊可用同名 mutant, 工作目錄不互相覆蓋)
   [ -n "${ONLY:-}" ] && [ "$b" != "$ONLY" ] && return   # ONLY=<區塊>: 只跑該區塊的 mutant
@@ -39,8 +39,10 @@ PY
     # ABC 回報 FAIL (反例) 時 sby 可能無法產生波形而報 ERROR, 以 engine 的結果為準
     if grep -qE "DONE \(FAIL|returned FAIL" $M/$n/bmc.log; then nk=$((nk + 1)); echo "$n: killed (BMC counterexample, port-level property)"
     else echo "$n: SURVIVED (only the helper invariants fail)"; surv=1; fi
-  elif grep -qE "DONE \((FAIL|UNKNOWN)" $M/$n/sby.log; then
-    nk=$((nk + 1)); echo "$n: killed ($(grep -oE 'DONE \([A-Z]+' $M/$n/sby.log | tail -1))"
+  elif grep -qE "DONE \(FAIL" $M/$n/sby.log; then
+    nk=$((nk + 1)); echo "$n: killed (FAIL: basecase counterexample)"
+  elif grep -qE "DONE \(UNKNOWN" $M/$n/sby.log; then
+    nk=$((nk + 1)); nu=$((nu + 1)); echo "$n: killed (UNKNOWN: induction only, no basecase counterexample within depth)"
   elif grep -q "DONE (PASS" $M/$n/sby.log; then echo "$n: SURVIVED"; surv=1
   else
     # 歸納逾時: 以 ABC bmc3 (深度 30) 找反例 (未植入錯誤的設計在同一設定下必須通過, run_formal.sh 的 prove 已保證)
@@ -71,17 +73,17 @@ mut npu_dma $E u4_sext      "(f == 2'd2) ? {4'd0, x} :" "(f == 2'd2) ? {{4{x[3]}
 mut npu_dma $E mx_nosign    "(x[3] ? 8'(-m) : m);" "(m);"
 mut npu_dma $E nib_order    "wire [DW/2-1:0] f_sel = half ? f_head[DW-1:DW/2] : f_head[DW/2-1:0];" "wire [DW/2-1:0] f_sel = half ? f_head[DW/2-1:0] : f_head[DW-1:DW/2];"
 mut npu_dma $E pop_first    "wire pop    = w_fire && (!dec || half);" "wire pop    = w_fire;"
-mut npu_dma $E half_addr    "assign h_wr_line = dec ? (l2 + 26'({wr, half})) : (l2 + 26'(wr));" "assign h_wr_line = dec ? (l2 + 26'(wr) + 26'(half)) : (l2 + 26'(wr));"
+mut npu_dma $E half_addr    ": dec ? (l2 + 26'({wr, half})) : (l2 + 26'(wr));" ": dec ? (l2 + 26'(wr) + 26'(half)) : (l2 + 26'(wr));"
 mut npu_dma $E dec_st       "dec <= !cmd_st && (cmd_fmt != 2'd0);" "dec <= (cmd_fmt != 2'd0);"
 mut npu_dma $E half_noflip  "if (dec && w_fire) half <= ~half;" "if (dec && pop) half <= ~half;"
 # 間接 gather / scatter (v6.3.13)。ind_nl 只造成停住 (位址表最後一個 line 沒讀, 安全性質不違反), 由 subsystem mutation 的 watchdog 抓
 mut npu_dma $E ind_skip_val   "wire        e_skip = ind && (e_val == 32'hFFFF_FFFF);" "wire        e_skip = ind && (e_val == 32'hFFFF_FFFE);"
 mut npu_dma $E ind_skip_nowait "wire ld_skip = can_iss && !st && e_skip && (pend_rd == '0);" "wire ld_skip = can_iss && !st && e_skip;"
-mut npu_dma $E ind_addr_col   "wire [31:0] e_addr = ind ? (ext + e_val + 32'(col)) : (erow + 32'(col));" "wire [31:0] e_addr = ind ? (ext + e_val) : (erow + 32'(col));"
-mut npu_dma $E ind_list_line  "assign h_rd_line = sel_l ? (list + 26'(lf)) : (l2 + 26'(iss));" "assign h_rd_line = sel_l ? (l2 + 26'(lf)) : (l2 + 26'(iss));"
+mut npu_dma $E ind_addr_col   "wire [31:0] e_addr = ind ? (ext + e_val + 32'(col)) :" "wire [31:0] e_addr = ind ? (ext + e_val) :"
+mut npu_dma $E ind_list_line  "assign h_rd_line = sel_l ? (list + 26'(lf)) :" "assign h_rd_line = sel_l ? (l2 + 26'(lf)) :"
 mut npu_dma $E ind_lfree      "wire l_free = ind && e_next && (ent == EW'(EPL - 1));" "wire l_free = ind && e_step && (ent == EW'(EPL - 1));"
 mut npu_dma $E ind_lslot      "lb[lbv[lh] ? lo : lh] <= h_rd_data;" "lb[lh] <= h_rd_data;"
-mut npu_dma $E ind_stskip     "assign m_wr_req  = st_wv && !e_skip;" "assign m_wr_req  = st_wv;"
+mut npu_dma $E ind_stskip     ": (st_wv && !e_skip);" ": (st_wv);"
 mut npu_dma $E ind_skip_data  "ld_skip ? '0 : m_rd_rdata;" "ld_skip ? m_rd_rdata : m_rd_rdata;"
 mut npu_dma $E ind_noev       "&& (st || e_v);" "&& 1'b1;"
 mut npu_dma $E ind_cw0        "wire e_wrap = ind ? (col == ((cols == '0) ? 16'd0 : cols - 1'b1))" "wire e_wrap = ind ? (col == ((cols == '0) ? 16'd1 : cols - 1'b1))"
@@ -188,8 +190,9 @@ mut orca_npu_ss $T vec_rr      "automatic int s = (int'(last) + 1 + i) % NSRC;" 
 mut orca_npu_ss $T llm_slot    "&& !llm_cv && !l_busy;" "&& !l_busy;"
 mut orca_npu_ss $T llm_id      "if (g_llm) llm_id <= head.id;" "if (l_done) llm_id <= head.id;"
 mut orca_npu_ss $T llm_sel     "sel[3] ? vec_id : llm_id;" "sel[3] ? vec_id : vec_id;"
-mut orca_npu_ss $T llm_rsvd    "head.op > NPU_OP_MOE ||" "head.op > NPU_OP_VEC ||"
+mut orca_npu_ss $T x_en_idle   "  wire  x_en   = (x_st == X_IDLE) ? xcmd_en : x_en_r;" "  wire  x_en   = x_en_r;"   # v6.3.18: 已排隊 op 7 用舊 EN (取代 llm_rsvd: op 7 不再是保留 op)
+mut orca_npu_ss $T x_off_nop   "(head.op == NPU_OP_XCMD && !x_en) ||" "1'b0 ||"
 mut orca_npu_ss $T llm_clr     "else if (load && sel[4]) llm_cv <= 1'b0;" "else if (load) llm_cv <= 1'b0;"
 mut orca_npu_ss $T vec_oc      "if (v_take) vec_id <= head.id;" "if (g_vec) vec_id <= head.id;"
-echo "=== formal mutation: $nk / $nt mutants killed"
+echo "=== formal mutation: $nk / $nt mutants killed ($((nk - nu)) by a basecase counterexample, $nu by induction only)"
 [ "$surv" -eq 0 ] || exit 1

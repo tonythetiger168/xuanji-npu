@@ -67,9 +67,9 @@ module npu_gemm_cu_tb #(parameter int N = 8);
   int gnt_pct = 100;                           // 每拍給 grant 的機率 (%)
   logic [RP-1:0] rg;                           // 每個讀取埠各自隨機 grant
   logic wg;
-  // 定向段 (dir_lk, 命令 2 .. 2+DIRN-1): 埠 0 先不給取線器 grant, 等寫回器進入讀取狀態 (W_RD / W_SC / W_SO) 且 lk_f
+  // 定向段 (dir_lk, 命令 DIR0 .. DIR0+DIRN-1; 命令 2 是 scratchpad 溢出的定向命令): 埠 0 先不給取線器 grant, 等寫回器進入讀取狀態 (W_RD / W_SC / W_SO) 且 lk_f
   // (取線器的請求先佔埠 0) 時才給: 這拍的 rd_gnt[0] 屬於取線器, 寫回器必須留在原狀態 (a_w_rd_gnt)。最多扣 300 拍。
-  localparam int DIRN = 24;
+  localparam int DIRN = 24, DIR0 = 3;
   bit dir_lk = 1'b0;
   int dmode = -1;                              // 定向段命令種類: 0 = MX (W_SC), 1 = 累加 (W_RD), 2 = FP8 輸出 (W_SO, N >= 8)
   int unsigned d_hold = 0, n_lkg[8] = '{default: 0};
@@ -116,6 +116,7 @@ module npu_gemm_cu_tb #(parameter int N = 8);
   } rec_t;
   rec_t q [$];                                 // 已受理、尚未完成握手 (依受理順序)
   rec_t cur;                                   // 正在送出的命令
+  bit f_spm = 0;                                 // 定向命令: 強制 spm = 1
   int unsigned n_fp = 0, n_bf = 0, n_mt = 0, n_spm = 0, n_fb = 0, n_bovl = 0, n_cv = 0, n_cv_s2 = 0, n_cv_tr = 0;
   int unsigned n_win[3] = '{0, 0, 0};
   int unsigned n_of[4] = '{0, 0, 0, 0}, n_ot = 0, n_osat = 0, n_onan = 0, n_osub = 0;   // 輸出格式統計                // 卷積視窗跨 1 / 2 / 3 個 line 的次數 (參考模型統計)
@@ -190,6 +191,7 @@ module npu_gemm_cu_tb #(parameter int N = 8);
       endcase
       cur.cts = 26'(CL + ur(0, 2));
       cur.spm = (k >= SPM_L * (64 / N) - 64) ? (ur(0, 3) != 0) : (ur(0, 1) == 0);   // 容量邊界附近多用 scratchpad
+      if (f_spm) cur.spm = 1'b1;
     end
     al = (k * N + 63) / 64;
     mem_ref = mt && (cur.bts < 26'(al));
@@ -442,20 +444,22 @@ module npu_gemm_cu_tb #(parameter int N = 8);
         bit serial;
         bit mt;
         k = pick_k(t);
-        // 定向段: 命令 2 .. 2+DIRN-1 輪流 MX / 累加 / FP8 輸出; 之後若還有狀態沒命中, 延長 (最多到 2+4*DIRN) 並只出缺的種類
+        // 定向段: 命令 DIR0 .. DIR0+DIRN-1 輪流 MX / 累加 / FP8 輸出; 之後若還有狀態沒命中, 延長 (最多到 DIR0+4*DIRN) 並只出缺的種類
         lk_miss = (n_lkg[5] == 0) ? 0 : (N >= 8 && n_lkg[6] == 0) ? 2 : (n_lkg[4] == 0) ? 1 : -1;
-        dir_lk = (t >= 2) && (t < 2 + DIRN || (t < 2 + 4 * DIRN && lk_miss >= 0));
-        dmode = !dir_lk ? -1 : (t >= 2 + DIRN) ? lk_miss : (N < 8 && (t - 2) % 3 == 2) ? 0 : (t - 2) % 3;
+        dir_lk = (t >= DIR0) && (t < DIR0 + DIRN || (t < DIR0 + 4 * DIRN && lk_miss >= 0));
+        dmode = !dir_lk ? -1 : (t >= DIR0 + DIRN) ? lk_miss : (N < 8 && (t - DIR0) % 3 == 2) ? 0 : (t - DIR0) % 3;
         mt = (t >= 2) && (ur(0, 2) == 0);
         // 串行多 tile: K 含 scratchpad 容量邊界 (2048 / 2049) 與超過容量
-        if (mt && ur(0, 2) == 0) case (ur(0, 3))
+        f_spm = (t == 2);
+        if (t == 2) begin mt = 1; k = SPM_L * (64 / N) + ur(1, 64); end   // 定向: 第 3 個命令一定是 A 超過 scratchpad 容量的串行多 tile (spm = 1)
+        else if (mt && ur(0, 2) == 0) case (ur(0, 3))
           0: k = SPM_L * (64 / N); 1: k = SPM_L * (64 / N) + 1; default: k = ur(SPM_L * (64 / N) - 64, 3000);
         endcase
         if (mt && k > 3000) mt = 0;
         if (dir_lk && k > KO) k = KO;                   // 定向段不串行: 長命令 (用整個記憶體) 縮短
         serial = !dir_lk && ((k > KO) || (ur(0, 9) == 0));          // 長命令或偶爾串行 (等前面全部完成)
         if (!serial || q.size() == 0) begin
-          if (t >= 2 && !dir_lk && ur(0, 4) == 0) make_conv(slot, t);
+          if (t >= 3 && !dir_lk && ur(0, 4) == 0) make_conv(slot, t);
           else make_cmd(k, k > KO, slot, t, mt);
           set_of();
           cur.serial = serial;
@@ -515,13 +519,13 @@ module npu_gemm_cu_tb #(parameter int N = 8);
     $display("GEMMCU: conv %0d (S=2 %0d, K truncated %0d; windows over 1/2/3 lines %0d/%0d/%0d)", n_cv, n_cv_s2, n_cv_tr, n_win[0], n_win[1], n_win[2]);
     $display("GEMMCU: seed=%0d cmds_ok=%0d (fp %0d bf16 %0d; multi-tile %0d: spm %0d spm-fallback %0d B-overlap %0d) resets=%0d overlapped=%0d three=%0d done_wait=%0d errors=%0d",
              seed, n_ok, n_fp, n_bf, n_mt, n_spm, n_fb, n_bovl, n_rst, n_ovl, n_three, n_dwait, n_err);
-    if (ncmds >= 100 && (n_mt == 0 || n_spm == 0)) begin $display("ERROR: no multi-tile / scratchpad command"); n_err++; end
+    if (ncmds >= 100 && (n_mt == 0 || n_spm == 0 || n_fb == 0)) begin $display("ERROR: no multi-tile / scratchpad command"); n_err++; end
     if (ncmds >= 100 && (n_cv == 0 || n_cv_s2 == 0 || n_win[1] == 0 || (N == 32 && n_win[2] == 0))) begin
       $display("ERROR: convolution cases not exercised"); n_err++;
     end
     if (n_ovl == 0 || n_three == 0) begin $display("ERROR: no overlap exercised"); n_err++; end
     $display("GEMMCU: directed port-0 lock grants (fetcher grant while writer waits) W_RD/W_SC/W_SO %0d/%0d/%0d", n_lkg[4], n_lkg[5], n_lkg[6]);
-    if (ncmds >= 2 + DIRN && (n_lkg[4] == 0 || n_lkg[5] == 0 || (N >= 8 && n_lkg[6] == 0))) begin
+    if (ncmds >= DIR0 + DIRN && (n_lkg[4] == 0 || n_lkg[5] == 0 || (N >= 8 && n_lkg[6] == 0))) begin
       $display("ERROR: directed lk_f sequence not hit"); n_err++;
     end
     if (n_err == 0) $display("TB PASS"); else $display("TB FAIL");
