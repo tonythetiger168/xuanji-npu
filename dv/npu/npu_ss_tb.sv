@@ -295,7 +295,10 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
   // x_tog 批次: 所有 op 7 的描述子版本都不符 (EN = 1 時讀描述子後 NOP, EN = 0 時直接 NOP, 兩者都沒有資料效果),
   // 每拍隨機切換 XCMD_CTL.EN, 包含前一個 XCMD 執行中關掉 EN、下一個 op 7 已排隊 (SVA 檢查不會送出孤立的描述子讀取, e2e 檢查每個 id 恰好完成一次)
   bit   x_tog = 1'b0;
+  bit   x_cfull = 1'b0;                 // 批次開頭: 先塞滿 npu_core (佇列 + 每個 CU 3 個長 GEMM), 再一個 XGEMM (c_x_full: 描述子到了但 core 佇列滿)
   int unsigned n_xflip = 0;
+  int unsigned n_xcfull = 0;
+  always @(posedge clk) if (dut.x_rdy && dut.x_gemm && !dut.c_cmd_ready) n_xcfull++;
   always @(posedge clk) if (x_tog && dut.x_st == 2'd0 && dut.go && dut.head.op == NPU_OP_XCMD && dut.x_en_r != dut.xcmd_en) n_xflip++;
   logic xcmd_en = 1'b1;
   // 讀描述子期間 (x_st = X_RD) 偶爾把 EN 拉低一拍: RTL 只在 X_IDLE 取樣, 這個命令仍須照 XCMD 執行
@@ -1116,6 +1119,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     focus = -1;
     if (cdv) cdv_bias(ncmd, mode, p_wt);                         // coverage-driven: 偏向尚未命中的 bin
     if (x_tog) begin mode = 0; if (ncmd < 40) ncmd = 40; end
+    if (x_cfull) begin mode = 1; if (ncmd < 3 * NCU + 12) ncmd = 3 * NCU + 12; end
     if (x_dir > 0) begin mode = 0; if (ncmd < 30) ncmd = 30; end   // 定向 XDMA 需要混合模式
     if (big) begin p_rgnt = 100; p_wgnt = 100; p_rv = 100; p_out = 0; end   // 長 DMA: 外部埠全速
     for (int i = 0; i < 8; i++) hot_l2[i] = 26'(ur(0, LINES - 1));
@@ -1137,6 +1141,24 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     xen = x_tog || (x_dir > 0) || !rnd(10);                          // 約 10% 的 batch: op 7 = 舊的 NOP (XCMD_CTL.EN = 0)
     vec_err_exp = 0; vec_err_got = 0;
     for (int i = 0; i < ncmd; i++) begin
+      if (x_cfull && i == 0) begin                                                              // core 塞滿後的 XGEMM
+        npu_tile_cmd_t cg, c0, c1;
+        bit bd;
+        logic [25:0] ga = pick_l2(64), gb = pick_l2(64), gc = pick_l2(CL * (3 * NCU + 6));
+        for (int q = 0; q < 3 * NCU + 6; q++) begin                                             // A / B 共用 (只讀), C 互不重疊
+          cg = '0; cg.id = ids[i]; cg.op = NPU_OP_GEMM; cg.k = 16'(ur(48, 64) * SPL); cg.a = ga; cg.b = gb; cg.c = gc + 26'(q * CL);
+          cg = mk_cmd(cg, 0);
+          prog.push_back(cg); prog_pos[int'(cg.id)] = i; ref_exec(cg);
+          i++;
+        end
+        x_gonly = 1; gen_xcmd(ids[i], ids[i + 1], 0, c0, c1, bd); x_gonly = 0;
+        if (bd) begin c1.id = ids[i]; prog.push_back(c1); prog_pos[int'(c1.id)] = i; ref_exec(c1); continue; end
+        prog.push_back(c0); prog_pos[int'(c0.id)] = i;
+        prog.push_back(c1); prog_pos[int'(c1.id)] = i + 1;
+        ref_exec(c1);
+        i++;
+        continue;
+      end
       if (!big && mode == 1 && i + 1 < ncmd && rnd(8)) begin                                   // GEMM 突發中的 XGEMM (v6.3.18)
         npu_tile_cmd_t c0, c1;
         bit bd;
@@ -1685,9 +1707,10 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       int extra = 5;
       for (int b = 0; b < int'(nb) && extra > 0; b++) begin
         if (b == 3) x_dir = 14;
-        if (b == 5) x_tog = 1;                           // EN 隨機切換批次                          // 定向 XCMD 批次 (同一般模式的 b == 11)
+        if (b == 5) x_tog = 1;                           // EN 隨機切換批次
+        if (b == 6) x_cfull = 1;                         // core 塞滿後的 XGEMM
         batch(ur(nc / 2, nc));
-        x_dir = 0; x_tog = 0;
+        x_dir = 0; x_tog = 0; x_cfull = 0;
         if (cdv_holes() == 0) begin if (cdv_closed_at < 0) cdv_closed_at = b + 1; extra--; end
       end
       $display("CDV: e2e bins %0d, holes %0d, closed after %0d batches", $bits(dut.u_e2e.hit), cdv_holes(), cdv_closed_at);
@@ -1702,14 +1725,16 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       foreach (pl[i]) fill_all(pl[i]);
     end else begin
       if (b == 12) x_tog = 1;                       // EN 隨機切換批次 (含已排隊的 op 7)
+      if (b == 14) x_cfull = 1;                     // core 塞滿後的 XGEMM
       if (b == 11) x_dir = 14;                      // 定向: 不合法的 XDMA 描述子 (轉置列數 / 總 line 數) 必須當 NOP
       batch((b % 5 == 0) ? 1 + ur(0, 3) : ur(nc / 2, nc), b == 1 && !$test$plusargs("no_big"));
-      x_dir = 0; x_tog = 0;
+      x_dir = 0; x_tog = 0; x_cfull = 0;
     end
     vec_k0();
     $display("NPUSS: N=%0d NCU=%0d NB=%0d seed=%0d batches=%0d cmds=%0d (KV %0d MOE %0d XGEMM %0d (multi-tile %0d conv %0d, general %0d) XDMA %0d (transpose %0d) XCMD-NOP %0d) resets=%0d errors=%0d",
              N, NCU, NB, seed, n_batch, n_cmds, n_kv, n_moe, n_xg, n_xg_mt, n_xcv, n_xcvg, n_xd, n_xtr, n_xnop, n_rst, n_err);
     if (n_batch >= 20 && (n_xg == 0 || n_xg_mt == 0 || n_xnop == 0 || n_xd == 0 || n_xtr == 0 || n_xcvg == 0)) begin $display("ERROR: XCMD not exercised"); n_err++; end
+    $display("NPUSS: XGEMM ready while npu_core queue full: %0d cycles", n_xcfull);
     $display("NPUSS: XCMD_CTL.EN flips with op 7 at the queue head in X_IDLE: %0d", n_xflip);
     if (n_batch >= 20 && n_xflip == 0) begin $display("ERROR: XCMD_CTL.EN toggle with queued op 7 not exercised"); n_err++; end
     if (n_err == 0) $display("TB PASS"); else $display("TB FAIL");
