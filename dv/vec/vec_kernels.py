@@ -4,7 +4,8 @@
 #   1. vec_ref.py 執行程式 → TB 向量檔 (RTL 必須位元一致, 由 run_vec.sh 執行)。
 #   2. 參考模型的輸出與 float64 (numpy) 的數學定義比較, 誤差須在門檻內 (輸入為同一組 FP32 值)。
 # kernel: softmax、LayerNorm、RMSNorm、GELU (tanh 近似)、SiLU、INT32 → FP32 反量化 + BF16 輸出、MXFP8 / MXFP4 解碼、
-#   top-16 (LLM 取樣 / MoE 路由: 每 16 個 logit 一個 LD + 兩個 TOPK)。
+#   top-16 (LLM 取樣 / MoE 路由: 每 16 個 logit 一個 LD + 兩個 TOPK);
+#   訓練 (v6.3.19): ReLU 反向、SGD + momentum (FMA)、BF16 隨機捨入 + GEMM byte-planar、MXFP8 量化、交叉熵梯度。
 # 用法: vec_kernels.py <輸出目錄> [D=1024]
 import os, struct, sys
 import numpy as np
@@ -143,9 +144,70 @@ def topk(L):
     return p + [E('ST', va=6, line=OUT), E('ST', va=7, line=OUT + 1)]
 
 
-def main():
-    out = sys.argv[1]
-    D = int(sys.argv[2]) if len(sys.argv) > 2 else 1024
+# ---------------- 訓練 (v6.3.19) ----------------
+DY, VEL, W, IDX = 0x6000, 0x7000, 0x8000, 0x9000
+
+
+def relu_bwd(L):
+    """dX = (X > 0) ? dY : 0 — CMP LT 產生 mask, SEL 選擇 (不用乘法, dY 為 inf / NaN 時也正確)。"""
+    p = [E('SPLAT', vd=0, imm=0)]
+    for l in range(L):
+        p += [E('LD', vd=1, line=X + l), E('LD', vd=2, line=DY + l), E('CMP', fn=0, vd=3, va=0, vb=1),
+              E('CMP', fn=3, vd=3, va=2, vb=0), E('ST', va=3, line=OUT + l)]
+    return p
+
+
+def sgd(L, lr, mu):
+    """SGD + momentum: v ← mu·v + g, w ← w − lr·v (兩個 FMA, 各一次捨入)。g 在 DY, v 在 VEL, w 在 W (原地更新)。"""
+    p = [splat(6, lr), splat(7, mu)]
+    for l in range(L):
+        p += [E('LD', vd=3, line=DY + l), E('LD', vd=2, line=VEL + l), E('FMA', fn=0, vd=3, va=7, vb=2),
+              E('ST', va=3, line=VEL + l), E('LD', vd=4, line=W + l), E('FMA', fn=2, vd=4, va=6, vb=3),
+              E('ST', va=4, line=W + l)]
+    return p
+
+
+def sr_bf16(L):
+    """FP32 主權重 → BF16 (隨機捨入): 每個 line 一個 RAND, SRBF, 再以 BF16 byte-planar (G = 8) 存成 GEMM 的版面。"""
+    p = [E('SPLAT', vd=0, imm=12345), E('RNG', fn=1, va=0)]
+    for l in range(0, L, 2):
+        p += [E('LD', vd=1, line=W + l), E('LD', vd=2, line=W + l + 1), E('RNG', fn=0, vd=6),
+              E('RNG', fn=2, vd=1, va=1, vb=6), E('RNG', fn=0, vd=6), E('RNG', fn=2, vd=2, va=2, vb=6),
+              E('ST', fn=2, va=1, vb=2, imm=1, line=OUT + l // 2)]
+    return p
+
+
+def mxfp8_q(L, fn):
+    """FP32 → MXFP8 (每 32 個元素一個 E8M0 比例, OCP: X = floor(log2(amax)) − emax): ABS、MAX、RMAX 求 amax,
+    MXSC 求比例, ST FP8 (imm[2] = 1: 比例 = vd 的 byte 0) 兩半合成一個 line; 比例以 FP32 存在 TMP (每 line 兩個)。"""
+    emax = 8 if fn == 3 else 15
+    p = []
+    for l in range(0, L, 4):                       # 4 個 FP32 line = 64 個元素 = 一個 FP8 line
+        for h in range(2):
+            p += [E('LD', vd=1, line=X + l + 2 * h), E('LD', vd=2, line=X + l + 2 * h + 1),
+                  E('CMP', fn=4, vd=3, va=1), E('CMP', fn=4, vd=4, va=2), E('MAX', vd=3, va=3, vb=4),
+                  E('RMAX', vd=3, va=3), E('CMP', fn=6, vd=5, va=3, imm=emax),
+                  E('ST', fn=fn, vd=5, va=1, vb=2, part=h, imm=4, line=OUT + l // 4),
+                  E('ST', va=5, line=TMP + l // 2 + h)]
+    return p
+
+
+def ce_grad(L, label):
+    """softmax 交叉熵對 logit 的梯度: dX = softmax(X) − onehot(label); onehot = CMP EQ(索引, label) (索引表在 IDX)。"""
+    p = softmax(L)
+    p += [splat(5, float(label))]
+    for l in range(L):
+        p += [E('LD', vd=1, line=OUT + l), E('LD', vd=3, line=IDX + l), E('CMP', fn=2, vd=4, va=3, vb=5),
+              E('SUB', vd=1, va=1, vb=4), E('ST', va=1, line=OUT + l)]
+    return p
+
+
+def main(out=None, D=None, sink=None):
+    """out: 寫 TB 向量檔的目錄; sink (list): 改為收集 (名稱, 初始 L2, 程式) (pyuvm 環境用)。"""
+    if out is None:
+        out = sys.argv[1]
+        D = int(sys.argv[2]) if len(sys.argv) > 2 else 1024
+    D = D or 1024
     L = D // VL
     rng = np.random.default_rng(7)
     ok = True
@@ -156,7 +218,10 @@ def main():
         mem = dict(mem0)
         recs, v = V.run(prog, mem)
         assert v.err == 0
-        V.write_tb(os.path.join(out, 'k_' + name), mem0, recs)
+        if sink is not None:
+            sink.append((name, mem0, prog))
+        else:
+            V.write_tb(os.path.join(out, 'k_' + name), mem0, recs)
         err, lim, what = check(mem)
         good = err <= lim
         ok &= good
@@ -239,6 +304,75 @@ def main():
         ri = np.argsort(-x, kind='stable')[:VL]
         return float(np.sum(yi != ri) + np.sum(y != x[ri])), 0.0, 'mismatches'
     go('topk', topk(L), m0, ck_tk)
+    # ---- 訓練 (v6.3.19) ----
+    # ReLU 反向: x 含 ±0 / 次正規 / 負數, dY 含 inf / NaN; 與 numpy where(x > 0, dy, 0) 位元一致
+    x = f32(rng.normal(0, 1, D)); x[:6] = [0.0, -0.0, 1e-40, -1e-40, np.inf, -np.inf]
+    dy = f32(rng.normal(0, 1, D)); dy[6:9] = [np.inf, -np.inf, np.nan]
+    m0 = {}; put(m0, X, x); put(m0, DY, dy)
+    def ck_relu(mem):
+        y = get(mem, OUT, D)
+        r = np.where(x > 0, dy, 0.0)
+        r[(x > 0) & (x < 1.2e-38)] = 0.0          # 次正規 x 當 0 (DAZ)
+        return float(np.sum(~((y == r) | (np.isnan(y) & np.isnan(r))))), 0.0, 'mismatches'
+    go('relu_bwd', relu_bwd(L), m0, ck_relu)
+    # SGD + momentum: 與 float64 的數學定義比較 (每步兩個 FMA, 每個一次捨入)
+    g = f32(rng.normal(0, 1e-2, D)); vel = f32(rng.normal(0, 1e-2, D)); w = f32(rng.normal(0, 1, D))
+    lr, mu = 0.01, 0.9
+    m0 = {}; put(m0, DY, g); put(m0, VEL, vel); put(m0, W, w)
+    def ck_sgd(mem):
+        v1 = float(np.float32(mu)) * vel + g
+        w1 = w - float(np.float32(lr)) * f32(v1)
+        e1 = np.max(np.abs(get(mem, VEL, D) - v1) / np.abs(v1))
+        e2 = np.max(np.abs(get(mem, W, D) - w1) / np.abs(w1))
+        return max(e1, e2), 2.0 ** -23, 'max_rel_err'
+    go('sgd', sgd(L, lr, mu), m0, ck_sgd)
+    # 隨機捨入到 BF16: 全部 = 1 + 2^-10 (BF16 格點 1 與 1 + 2^-7 之間), 平均應接近原值 (RNE 會偏 −2^-10);
+    #   版面檢查: 依 GEMM BF16 byte-planar (N = 8) 的定義 (每個 k: 8 個低位元組、8 個高位元組) 解回
+    xv = 1.0 + 2.0 ** -10
+    w = np.full(D, xv)
+    m0 = {}; put(m0, W, w)
+    def ck_sr(mem):
+        by = [(mem[OUT + l] >> (8 * i)) & 0xFF for l in range(L // 2) for i in range(64)]
+        y = []
+        for e in range(D):
+            line, j = divmod(e, 32)
+            k, i = divmod(j, 8)
+            lo, hi = by[64 * line + 16 * k + i], by[64 * line + 16 * k + 8 + i]
+            y.append(u2f((hi << 24) | (lo << 16)))
+        y = np.array(y)
+        bad_grid = np.sum((y != 1.0) & (y != 1.0 + 2.0 ** -7))
+        return abs(y.mean() - xv) + bad_grid, 2.0 ** -12, '|mean-x| (+grid errors)'
+    go('sr_bf16', sr_bf16(L), m0, ck_sr)
+    # MXFP8 量化 (E4M3 / E5M2): 每 32 個元素的比例 = floor(log2 amax) − emax; 反量化誤差 <= 半個 ulp
+    #   (E4M3 正規 2^-4 相對, 次正規 / 飽和另計), 比例與 OCP 定義相同
+    for name, fn, m, emax, mx_ in (('mxq_e4m3', 3, 3, 8, 448.0), ('mxq_e5m2', 4, 2, 15, 57344.0)):
+        x = f32(rng.normal(0, 1, D) * np.exp(rng.normal(0, 2, D)))
+        m0 = {}; put(m0, X, x)
+        def ck_q(mem, x=x, fn=fn, m=m, emax=emax, mx_=mx_):
+            worst = 0.0
+            for b in range(D // 32):
+                blk = x[32 * b: 32 * b + 32]
+                Xs = (mem[TMP + b] & 0xFF)
+                Xr = int(np.floor(np.log2(np.max(np.abs(blk))))) - emax + 127
+                if Xs != Xr:
+                    return 1e9, 0.0, 'scale mismatch'
+                sc = 2.0 ** (Xs - 127)
+                codes = [(mem[OUT + b // 2] >> (8 * (32 * (b % 2) + i))) & 0xFF for i in range(32)]
+                deq = np.array([fp8_val(c, fn == 3) for c in codes]) * sc
+                q = np.abs(blk) / sc
+                ulp = 2.0 ** (np.maximum(np.floor(np.log2(np.maximum(q, 1e-300))), 1 - (7 if fn == 3 else 15)) - m) * sc
+                lim = np.where(q > mx_, np.abs(blk) - mx_ * sc, ulp / 2)          # 飽和: 誤差 = 超出的部分
+                worst = max(worst, float(np.max(np.abs(deq - blk) - lim)))
+            return max(worst, 0.0), 0.0, 'max(err - half_ulp)'
+        go(name, mxfp8_q(L, fn), m0, ck_q)
+    # 交叉熵梯度: softmax(x) − onehot(label)
+    x = f32(rng.normal(0, 4, D)); label = 77
+    m0 = {}; put(m0, X, x); put(m0, IDX, np.arange(D, dtype=np.float64))
+    def ck_ce(mem):
+        y = get(mem, OUT, D)
+        r = np.exp(x - x.max()); r /= r.sum(); r[label] -= 1.0
+        return float(np.max(np.abs(y - r))), 1e-6, 'max_abs_err'
+    go('ce_grad', ce_grad(L, label), m0, ck_ce)
     return 0 if ok else 1
 
 

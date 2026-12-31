@@ -14,10 +14,12 @@ NV = 8                                           # 向量暫存器數
 QNAN = 0x7FC00000
 
 # 指令 (npu_vec_ins_t, 77 bit): {op[3:0], fn[2:0], vd[2:0], va[2:0], vb[2:0], part[2:0], imm[31:0], line[25:0]}
-OPS = dict(NOP=0, LD=1, ST=2, ADD=3, SUB=4, MUL=5, MAX=6, SFU=7, SPLAT=8, RSUM=9, RMAX=10, TOPK=11)
+OPS = dict(NOP=0, LD=1, ST=2, ADD=3, SUB=4, MUL=5, MAX=6, SFU=7, SPLAT=8, RSUM=9, RMAX=10, TOPK=11, FMA=12, CMP=13, RNG=14)
 OPN = {v: k for k, v in OPS.items()}
 LD_FMT = dict(FP32=0, BF16=1, FP16=2, INT32=3, E4M3=4, E5M2=5, E2M1=6)    # LD 的 fn
-ST_FMT = dict(FP32=0, BF16=1)                                            # ST 的 fn
+ST_FMT = dict(FP32=0, BF16=1, BF16P=2, E4M3=3, E5M2=4, B8=5)              # ST 的 fn (2..5: v6.3.19 訓練)
+CMP_FN = dict(LT=0, LE=1, EQ=2, SEL=3, ABS=4, MIN=5, MXSC=6)             # CMP 的 fn
+RNG_FN = dict(RAND=0, SEED=1, SRBF=2)                                    # RNG 的 fn
 SFU_FN = dict(RECIP=0, RSQRT=1, EXP2=2, EXP=3, SINPI=4, COSPI=5)          # SFU 的 fn
 INS_W = 77
 
@@ -41,14 +43,20 @@ def dec(v):
 
 def legal(f):
     op, fn = f['op'], f['fn']
-    if op > 11:
+    if op > 14:
         return False
+    if op == 12:
+        return fn <= 3
+    if op == 13:
+        return fn <= 6
+    if op == 14:
+        return fn <= 2
     if op == 11:
         return fn <= 1
     if op == 1:
         return fn <= 6
     if op == 2:
-        return fn <= 1
+        return fn <= 5
     if op == 7:
         return fn <= 5
     return True
@@ -101,11 +109,148 @@ def ld_lanes(line_val, fmt, part, scale):
     return [dec_elem((line_val >> (w * (base + i))) & ((1 << w) - 1), fmt, scale) for i in range(VL)]
 
 
-def st_line(va, vb, fmt):
+def st_line(va, vb, fmt, imm=0):
     if fmt == 'FP32':
         return sum(va[i] << (32 * i) for i in range(VL))
     el = [fp_ref.cvt(x, fp_ref.FP32, fp_ref.BF16) for x in va + vb]
+    if fmt == 'BF16P':                           # GEMM byte-planar: 每組 G 個元素先放低位元組、再放高位元組
+        g = 4 << (imm & 3)
+        by = [0] * 64
+        for e, x in enumerate(el):
+            o = 2 * g * (e // g) + e % g
+            by[o], by[o + g] = x & 0xFF, x >> 8
+        return sum(by[i] << (8 * i) for i in range(64))
     return sum(el[i] << (16 * i) for i in range(2 * VL))
+
+
+# FP8 編碼 (MX 量化): (E, M, bias, 最大有限值的碼, NaN 碼)
+ENC8 = {'E4M3': (4, 3, 7, 0x7E, 0x7F), 'E5M2': (5, 2, 15, 0x7B, 0x7E)}
+
+
+def enc8(x, scale, fmt):
+    """FP32 x ÷ 2^(scale-127) → FP8 碼: RNE (含次正規數), 超過最大值 (含 inf) 飽和, NaN / scale 0xFF → NaN 碼, 輸入 DAZ。"""
+    e, m, bias, maxc, nanc = ENC8[fmt]
+    c, s, v = fp_ref.classify(x, fp_ref.FP32)
+    if scale == 0xFF or c == 'nan':
+        return nanc
+    if c == 'inf':
+        return (s << 7) | maxc
+    if c == 'zero':
+        return s << 7
+    a = abs(v) * Fraction(2) ** (127 - scale)
+    k = a.numerator.bit_length() - a.denominator.bit_length()
+    while Fraction(2) ** k > a:
+        k -= 1
+    while Fraction(2) ** (k + 1) <= a:
+        k += 1
+    sub = k < 1 - bias
+    quantum = Fraction(2) ** ((1 - bias if sub else k) - m)
+    t = a / quantum
+    n, r = divmod(t.numerator, t.denominator)
+    rem = Fraction(r, t.denominator)
+    if rem > Fraction(1, 2) or (rem == Fraction(1, 2) and n & 1):
+        n += 1
+    code = n if sub else ((k + bias - 1) << m) + n
+    return (s << 7) | min(code, maxc)
+
+
+def st_half(va, vb, vd, fmt, imm, part):
+    """ST fn 3..5 的半個 line (32 byte)。FP8 比例 = vd 的位元組 (imm[2] = 0: 第 e % G 個; 1: 第 0 個)。"""
+    el = va + vb
+    if fmt == 'B8':
+        by = [x & 0xFF for x in el]
+    else:
+        cb = [(vd[i // 4] >> (8 * (i % 4))) & 0xFF for i in range(64)]
+        g = 4 << (imm & 3)
+        by = [enc8(x, cb[0] if imm & 4 else cb[e % g], fmt) for e, x in enumerate(el)]
+    return sum(by[i] << (8 * i) for i in range(32))
+
+
+# ---------------- 訓練運算 (v6.3.19) ----------------
+def fp_fma(a, b, c, neg_p=0, neg_c=0):
+    """(±a × b) ± c, 一次 RNE 捨入; DAZ / FTZ; NaN、inf × 0、inf − inf → qNaN; 精確 0: 兩項都是 0 且同為負 → −0, 否則 +0。"""
+    ca, sa, va = fp_ref.classify(a, fp_ref.FP32)
+    cb, sb, vb = fp_ref.classify(b, fp_ref.FP32)
+    cc, sc, vc = fp_ref.classify(c, fp_ref.FP32)
+    sp, sc = sa ^ sb ^ neg_p, sc ^ neg_c
+    if 'nan' in (ca, cb, cc) or (ca == 'inf' and cb == 'zero') or (cb == 'inf' and ca == 'zero'):
+        return QNAN
+    pinf = ca == 'inf' or cb == 'inf'
+    if pinf and cc == 'inf':
+        return ((sp << 31) | 0x7F800000) if sp == sc else QNAN
+    if pinf:
+        return (sp << 31) | 0x7F800000
+    if cc == 'inf':
+        return (sc << 31) | 0x7F800000
+    pv = abs(va * vb) * (-1 if sp else 1)
+    cv = abs(vc) * (-1 if sc else 1)
+    v = pv + cv
+    pz, cz = ca == 'zero' or cb == 'zero', cc == 'zero'
+    return fp_ref.round_to(v, 1 if (pz and cz and sp and sc) else 0, fp_ref.FP32)
+
+
+def daz_val(x):
+    c, s, v = fp_ref.classify(x, fp_ref.FP32)
+    if c == 'nan':
+        return None
+    if c == 'inf':
+        return float('-inf') if s else float('inf')
+    return v
+
+
+def cmp_op(fn, a, b, c, imm):
+    if fn <= 2:
+        x, y = daz_val(a), daz_val(b)
+        if x is None or y is None:
+            t = False
+        else:
+            t = [x < y, x <= y, x == y][fn]
+        return 0x3F800000 if t else 0
+    if fn == 3:
+        return a if c & 0x7FFFFFFF else b
+    if fn == 4:
+        return a & 0x7FFFFFFF
+    if fn == 5:
+        return fp_min(a, b)
+    e = (a >> 23) & 0xFF
+    return 0xFF if e == 0xFF else max(e - (imm & 0xFF), 0)
+
+
+def fp_min(a, b):
+    """min: 任一 NaN → qNaN; DAZ (結果以 ±0 表示); min(+0, −0) = −0。"""
+    ca, sa, va = fp_ref.classify(a, fp_ref.FP32)
+    cb, sb, vb = fp_ref.classify(b, fp_ref.FP32)
+    if ca == 'nan' or cb == 'nan':
+        return QNAN
+    x, y = daz_val(a), daz_val(b)
+    if ca == 'zero' and cb == 'zero':
+        return (sa | sb) << 31
+    if x < y or (x == y and False):
+        return (sa << 31) if ca == 'zero' else a
+    if y < x:
+        return (sb << 31) if cb == 'zero' else b
+    return (sa << 31) if ca == 'zero' else a      # 相等 (非 0): 位元相同
+
+
+def xs32(x):
+    x ^= (x << 13) & 0xFFFFFFFF
+    x ^= x >> 17
+    x ^= (x << 5) & 0xFFFFFFFF
+    return x
+
+
+RNG_K = [(0x9E3779B9 * (i + 1)) & 0xFFFFFFFF for i in range(VL)]
+
+
+def srbf(a, r):
+    """隨機捨入到 BF16 精度 (結果仍為 FP32, 低 16 bit 為 0): 低 16 bit 加亂數 r 後截斷。"""
+    e = (a >> 23) & 0xFF
+    if e == 0xFF:
+        return QNAN if a & 0x7FFFFF else a
+    if e == 0:
+        return a & 0x80000000
+    t = (a & 0x7FFFFFFF) + (r & 0xFFFF)
+    return (a & 0x80000000) | (t & 0x7FFF0000)
 
 
 # ---------------- 運算 ----------------
@@ -159,6 +304,14 @@ class Vec:
     def __init__(self):
         self.r = [[0] * VL for _ in range(NV)]
         self.err = 0
+        self.rs = list(RNG_K)                    # RNG 狀態 (reset 值)
+        self.stg = None                          # 半個 line 的暫存 (資料無 reset)
+        self.stg_tag = None                      # 暫存有效時 = (line, fn); reset 及後半用過後 = None
+
+    def reset(self):
+        self.err = 0
+        self.rs = list(RNG_K)
+        self.stg_tag = None
 
     def step(self, ins, mem):
         """執行一個指令; mem: dict line → 512 bit 整數 (未寫過的 line 為 0)。"""
@@ -174,7 +327,20 @@ class Vec:
             res = ld_lanes(mem.get(f['line'], 0), fmt, f['part'], f['imm'] & 0xFF)
         elif op == 'ST':
             fmt = [k for k, v in ST_FMT.items() if v == fn][0]
-            mem[f['line']] = st_line(a, b, fmt)
+            if fn >= 3:
+                h = st_half(a, b, self.r[f['vd']], fmt, f['imm'], f['part'])
+                if f['part'] & 1:                # 後半: 只在暫存有效且同 line / fn 時寫入, 否則 err; 用過即失效
+                    ok = self.stg_tag == (f['line'], fn)
+                    self.stg_tag = None
+                    if not ok:
+                        self.err = 1
+                        return
+                    mem[f['line']] = (h << 256) | self.stg
+                else:
+                    self.stg = h
+                    self.stg_tag = (f['line'], fn)
+            else:
+                mem[f['line']] = st_line(a, b, fmt, f['imm'])
         elif op == 'ADD':
             res = [fp_ref.fp_add(a[i], b[i]) for i in range(VL)]
         elif op == 'SUB':
@@ -194,6 +360,20 @@ class Vec:
         elif op == 'TOPK':
             vals, idx = topk(a, f['imm'], b, self.r[f['vd']])
             res = idx if fn & 1 else vals
+        elif op == 'FMA':
+            c = self.r[f['vd']]
+            res = [fp_fma(a[i], b[i], c[i], fn >> 1, fn & 1) for i in range(VL)]
+        elif op == 'CMP':
+            c = self.r[f['vd']]
+            res = [cmp_op(fn, a[i], b[i], c[i], f['imm']) for i in range(VL)]
+        elif op == 'RNG':
+            if fn == 0:
+                res = list(self.rs)
+                self.rs = [xs32(x) for x in self.rs]
+            elif fn == 1:
+                self.rs = [(a[i] ^ RNG_K[i]) or RNG_K[i] for i in range(VL)]
+            else:
+                res = [srbf(a[i], b[i]) for i in range(VL)]
         if res is not None:
             self.r[f['vd']] = res
 
@@ -210,15 +390,25 @@ def run(prog, mem):
     v, recs = Vec(), []
     for ins in prog:
         if ins in (RESET, ERRCLR):
+            if ins == RESET:
+                v.reset()
             v.err = 0
+            v.stg_tag = None                     # err_clr (= 引擎的新命令) 也讓暫存失效
             recs.append((0, 4 if ins == RESET else 5, 0, 0))
             continue
         f = dec(ins)
         st = {}
         if legal(f) and OPN[f['op']] == 'ST':
             v.step(ins, st)
-            mem[f['line']] = st[f['line']]
-            recs.append((ins, 2, v.err, st[f['line']]))
+            if f['line'] in st:
+                mem[f['line']] = st[f['line']]
+                recs.append((ins, 2, v.err, st[f['line']]))
+            else:                                # 半個 line 存入暫存: 不寫 L2、不寫暫存器
+                recs.append((ins, 0, v.err, 0))
+            continue
+        if legal(f) and OPN[f['op']] == 'RNG' and f['fn'] == 1:
+            v.step(ins, mem)
+            recs.append((ins, 0, v.err, 0))      # SEED: 不寫暫存器
             continue
         v.step(ins, mem)
         if not legal(f):

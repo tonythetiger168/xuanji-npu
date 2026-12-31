@@ -32,3 +32,12 @@ endmodule
 module fp_from_int (input logic [31:0] a, output logic [31:0] y);
   (* anyseq *) logic [31:0] v; assign y = v;
 endmodule
+// v6.3.19 訓練指令的浮點元件
+module fp_fma (input logic [31:0] a, b, c, input logic np, nc, output logic [31:0] y);
+  (* anyseq *) logic [31:0] v; assign y = v;
+endmodule
+module fp_small_enc #(parameter int E = 4, parameter int M = 3, parameter int BIAS = 7, parameter int KMAX = 8,
+                      parameter logic [6:0] MAXC = 7'h7E, parameter logic [7:0] NANC = 8'h7F) (
+  input logic [31:0] x, input logic [7:0] scale, output logic [7:0] y);
+  (* anyseq *) logic [7:0] v; assign y = v;
+endmodule

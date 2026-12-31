@@ -148,13 +148,22 @@ mut npu_core $C busy_no_cpl   "assign busy = (|cu_busy) || (|cpl_pend) || cpl_va
 mut npu_core $C busy_no_cu    "assign busy = (|cu_busy) || (|cpl_pend) || cpl_valid || q_head_v;" "assign busy = (|cpl_pend) || cpl_valid || q_head_v;"
 V=rtl/npu/npu_vec.sv
 mut npu_vec $V rdy_no_gnt   "assign ins_ready = is_ld ? rd_gnt" "assign ins_ready = is_ld ? 1'b1"
-mut npu_vec $V st_writes    " && ins.op != VOP_ST;" ";"
+mut npu_vec $V st_writes    "ins.op != VOP_NOP && ins.op != VOP_ST &&" "ins.op != VOP_NOP &&"
 mut npu_vec $V err_nostick  "    else if (err_clr)          err <= 1'b0;" "    else                       err <= 1'b0;"   # err 不黏著 (下一拍就清掉)
-mut npu_vec $V ill_st       "(ins.op == VOP_ST && ins.fn > 3'd1)" "(ins.op == VOP_ST && ins.fn > 3'd2)"
+mut npu_vec $V ill_st       "(ins.op == VOP_ST && ins.fn > 3'd5)" "(ins.op == VOP_ST && ins.fn > 3'd6)"
 mut npu_vec $V rd_line      "assign rd_line   = ins.line;" "assign rd_line   = ins.line ^ 26'd1;"
 mut npu_vec $V reg_all      "if (we && ins.vd == 3'(r)) q <= wd;" "if (we) q <= wd;"
-mut npu_vec $V st_illegal   "wire is_st = ins_valid && !illegal && ins.op == VOP_ST;" "wire is_st = ins_valid && ins.op == VOP_ST;"
+mut npu_vec $V st_illegal   "wire is_st = ins_valid && !illegal && ins.op == VOP_ST && !st_stg && !st_bad;" "wire is_st = ins_valid && ins.op == VOP_ST && !st_stg && !st_bad;"
 mut npu_vec $V ill_topk     "(ins.op == VOP_TOPK && ins.fn > 3'd1)" "(ins.op == VOP_TOPK && ins.fn > 3'd2)"
+# v6.3.19 訓練指令: 非法 fn 當合法、半個 line 的暫存 ST 也寫 L2、SEED 寫 vd、op 15 當合法
+mut npu_vec $V ill_fma      "(ins.op == VOP_FMA && ins.fn > 3'd3)" "(ins.op == VOP_FMA && ins.fn > 3'd4)"
+mut npu_vec $V ill_rng      "(ins.op == VOP_RNG && ins.fn > 3'd2)" "(ins.op == VOP_RNG && ins.fn > 3'd3)"
+mut npu_vec $V stg_writes   "wire is_st = ins_valid && !illegal && ins.op == VOP_ST && !st_stg && !st_bad;" "wire is_st = ins_valid && !illegal && ins.op == VOP_ST && !st_bad;"
+mut npu_vec $V half_nobad   "wire is_st = ins_valid && !illegal && ins.op == VOP_ST && !st_stg && !st_bad;" "wire is_st = ins_valid && !illegal && ins.op == VOP_ST && !st_stg;"   # 沒有前半的後半也寫入
+mut npu_vec $V half_nov     "!(stg_v && stg_ln == ins.line && stg_fn == ins.fn)" "!(stg_ln == ins.line && stg_fn == ins.fn)"   # 不看有效位元
+mut npu_vec $V half_noerr   "else if (fire && (illegal || (ins.op == VOP_ST && st_bad))) err" "else if (fire && illegal) err"   # 不合法的後半不設 err
+mut npu_vec $V seed_writes  " && !(ins.op == VOP_RNG && ins.fn == 3'd1);" ";"
+mut npu_vec $V ill_op15     "wire illegal = (ins.op > VOP_RNG) ||" "wire illegal = 1'b0 ||"
 # npu_topk (TOPK 的 bitonic 網路; 0-1 原理, W = 1)
 mut npu_topk $V dir          "localparam bit DN = ((i >> p) & 1) == 0;" "localparam bit DN = 1'b1;"   # 每段都降序 (不再形成 bitonic 序列)
 # (整個方向顛倒 = 等價 mutant: a、b 都升序時 c 仍是 bitonic, 最後的降序合併照樣正確)

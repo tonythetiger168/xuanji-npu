@@ -13,3 +13,4 @@ formal/*/*_cover/
 formal/*/*_bmc/
 formal/*/sby_run.log
 build/
+formal/*/*/status.sqlite

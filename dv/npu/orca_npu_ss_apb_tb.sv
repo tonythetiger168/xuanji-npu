@@ -71,7 +71,7 @@ module orca_npu_ss_apb_tb;
     begin                                                      // 向量程式 (ext 0x500): LD r0 ← L2 0x40; 非法; ST r0 → L2 0x60
       npu_vec_pkg::npu_vec_ins_t x0, x1, x2;
       x0 = '0; x0.op = npu_vec_pkg::VOP_LD; x0.vd = 3'd0; x0.line = 26'h40;
-      x1 = '0; x1.op = npu_vec_pkg::vop_e'(4'd13);
+      x1 = '0; x1.op = npu_vec_pkg::vop_e'(4'd15);                 // 非法 (op 15)
       x2 = '0; x2.op = npu_vec_pkg::VOP_ST; x2.va = 3'd0; x2.line = 26'h60;
       ext[32'h500] = '0; ext[32'h500][76:0] = x0; ext[32'h500][128 +: 77] = x1; ext[32'h500][256 +: 77] = x2;
     end

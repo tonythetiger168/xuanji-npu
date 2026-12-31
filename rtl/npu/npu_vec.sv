@@ -8,7 +8,10 @@
 // npu_vec: 單發射、依序; 每拍執行一個指令 (LD / ST 等到 L2 grant)。
 //   指令以 valid / ready 交握, 等待期間指令須保持不變 (SVA 假設)。
 //   L2 介面同 npu_gemm_cu: 讀為組合式 (rd_data 與 rd_gnt 同拍), 寫在 wr_gnt 拍完成; 等待時請求保持。
-//   非法編碼 (op > 11、LD fn = 7、ST fn > 1、SFU fn > 5、TOPK fn > 1) 當成 NOP 接受並設定黏著的 err (reset 或 err_clr 清除)。
+//   非法編碼 (op 15、LD fn = 7、ST fn > 5、SFU fn > 5、TOPK fn > 1、FMA fn > 3、CMP fn > 6、RNG fn > 2) 當成 NOP 接受並設定
+//   黏著的 err (reset 或 err_clr 清除)。
+// 訓練指令 (v6.3.19): FMA、CMP (比較 / 選擇 / ABS / MIN / MX 比例)、RNG (xorshift32 亂數、隨機捨入到 BF16)、
+//   ST 的 BF16 byte-planar (GEMM A / B 版面)、FP8 E4M3 / E5M2 (E8M0 比例) 與位元組打包; 見 docs/npu_vec.md。
 //   暫存器檔無 reset (資料暫存器); TB 開始時以 SPLAT 初始化。
 // 歸約 (RSUM / RMAX) 以固定順序的樹: 每層 x[i] = f(x[2i], x[2i+1]), 結果廣播到 vd 每個 lane。
 // TOPK (v6.3.14, LLM 取樣的 top-k / MoE 路由): 32 個 (值, 索引) = 候選 va (索引 imm + lane) 與目前的前 16 (vb, 索引表 vd),
@@ -41,22 +44,35 @@ module npu_vec
   wire  [VL-1:0][31:0] c = vr[RW'(ins.vd)];          // TOPK fn 1: 目前的索引表
 
   // ---------------- 解碼 ----------------
-  wire illegal = (ins.op > VOP_TOPK) || (ins.op == VOP_LD && ins.fn == 3'd7) ||
-                 (ins.op == VOP_ST && ins.fn > 3'd1) || (ins.op == VOP_SFU && ins.fn > 3'd5) ||
-                 (ins.op == VOP_TOPK && ins.fn > 3'd1);
+  wire illegal = (ins.op > VOP_RNG) || (ins.op == VOP_LD && ins.fn == 3'd7) ||
+                 (ins.op == VOP_ST && ins.fn > 3'd5) || (ins.op == VOP_SFU && ins.fn > 3'd5) ||
+                 (ins.op == VOP_TOPK && ins.fn > 3'd1) || (ins.op == VOP_FMA && ins.fn > 3'd3) ||
+                 (ins.op == VOP_CMP && ins.fn > 3'd6) || (ins.op == VOP_RNG && ins.fn > 3'd2);
+  // ST fn 3..5 (半個 line) 的 part[0] = 0: 只存入暫存, 不寫 L2
+  // part[0] = 1 只在暫存有效 (reset 後寫過、還沒被用掉) 且與存入時同一 line、同一 fn 才寫入; 否則不寫 L2、設 err。
+  // 不論寫不寫, part[0] = 1 都把暫存標成已用 (consume once); err_clr (npu_vec_eng: 新命令開始) 也清除: 前半只對同一個命令有效
+  logic        stg_v;                              // 暫存有效
+  logic [25:0] stg_ln;                             // 存入時的 line / fn
+  logic [2:0]  stg_fn;
+  wire st_half = ins.fn >= 3'd3;
+  wire st_stg  = st_half && !ins.part[0];
+  wire st_bad  = st_half && ins.part[0] && !(stg_v && stg_ln == ins.line && stg_fn == ins.fn);
   wire is_ld = ins_valid && !illegal && ins.op == VOP_LD;
-  wire is_st = ins_valid && !illegal && ins.op == VOP_ST;
+  wire is_st = ins_valid && !illegal && ins.op == VOP_ST && !st_stg && !st_bad;
   assign rd_req    = is_ld;
   assign rd_line   = ins.line;
   assign wr_req    = is_st;
   assign wr_line   = ins.line;
   assign ins_ready = is_ld ? rd_gnt : is_st ? wr_gnt : 1'b1;
   wire fire = ins_valid && ins_ready;
-  wire we   = fire && !illegal && ins.op != VOP_NOP && ins.op != VOP_ST;
+  wire we   = fire && !illegal && ins.op != VOP_NOP && ins.op != VOP_ST && !(ins.op == VOP_RNG && ins.fn == 3'd1);
+  wire stg_we = fire && !illegal && ins.op == VOP_ST && st_stg;
+  wire stg_use = fire && !illegal && ins.op == VOP_ST && st_half && ins.part[0];   // 後半 (合法或不合法) 用掉暫存
+  wire rng_we = fire && !illegal && ins.op == VOP_RNG && ins.fn <= 3'd1;
 
   always_ff @(posedge clk or negedge rst_n)
     if (!rst_n)                err <= 1'b0;
-    else if (fire && illegal)  err <= 1'b1;
+    else if (fire && (illegal || (ins.op == VOP_ST && st_bad))) err <= 1'b1;   // 不合法指令, 或沒有對應前半的 ST 後半
     else if (err_clr)          err <= 1'b0;
 
   // ---------------- 載入: 格式轉換 ----------------
@@ -65,7 +81,8 @@ module npu_vec
   wire [63:0]  s4  = rd_data[64 * ins.part +: 64];
   logic [VL-1:0][31:0] ld_v;
   // ---------------- 逐 lane 運算 ----------------
-  logic [VL-1:0][31:0] add_v, mul_v, max_v, sfu_v;
+  logic [VL-1:0][31:0] add_v, mul_v, max_v, sfu_v, fma_v, cmp_v, rng_v;
+  logic [VL-1:0][31:0] rs;                         // RNG 狀態 (每 lane 一個 xorshift32)
   for (genvar i = 0; i < VL; i++) begin : g_lane
     logic [31:0] d_bf, d_i;
     logic [18:0] d_h;                              // FP32 高 19 bit (低 13 bit 為 0)
@@ -99,6 +116,55 @@ module npu_vec
     fp_mul #(.E(8), .M(23)) u_mul (.a(a[i]), .b(b[i]), .y(mul_v[i]));
     fp_max                  u_max (.a(a[i]), .b(b[i]), .y(max_v[i]));
     sfu                     u_sfu (.op(ins.fn), .x(a[i]), .y(sfu_v[i]));
+    // ---- 訓練 (v6.3.19) ----
+    fp_fma                  u_fma (.a(a[i]), .b(b[i]), .c(c[i]), .np(ins.fn[1]), .nc(ins.fn[0]), .y(fma_v[i]));
+    // 比較: DAZ (次正規 = 0, ±0 相等), 任一 NaN → 假
+    wire nan_ab = (a[i][30:23] == 8'hFF && a[i][22:0] != '0) || (b[i][30:23] == 8'hFF && b[i][22:0] != '0);
+    wire [31:0] az = (a[i][30:23] == '0) ? 32'd0 : a[i];
+    wire [31:0] bz = (b[i][30:23] == '0) ? 32'd0 : b[i];
+    wire c_eq = !nan_ab && az == bz;
+    wire c_lt = !nan_ab && ((az[31] != bz[31]) ? az[31] : az[31] ? (az[30:0] > bz[30:0]) : (az[30:0] < bz[30:0]));
+    // MIN = −max(−a, −b) (NaN 仍為標準 qNaN; min(+0, −0) = −0)
+    logic [31:0] mn;
+    fp_max u_min (.a({~a[i][31], a[i][30:0]}), .b({~b[i][31], b[i][30:0]}), .y(mn));
+    // MX 比例: 指數欄 − emax, 下限 0; 指數欄 0xFF → 0xFF
+    wire [8:0] xs = {1'b0, a[i][30:23]} - {1'b0, ins.imm[7:0]};
+    always_comb
+      unique case (ins.fn)
+        3'd0:    cmp_v[i] = c_lt ? 32'h3F80_0000 : 32'd0;
+        3'd1:    cmp_v[i] = (c_lt || c_eq) ? 32'h3F80_0000 : 32'd0;
+        3'd2:    cmp_v[i] = c_eq ? 32'h3F80_0000 : 32'd0;
+        3'd3:    cmp_v[i] = (c[i][30:0] != '0) ? a[i] : b[i];
+        3'd4:    cmp_v[i] = {1'b0, a[i][30:0]};
+        3'd5:    cmp_v[i] = (mn == 32'h7FC0_0000) ? mn : {~mn[31], mn[30:0]};
+        default: cmp_v[i] = {24'd0, (a[i][30:23] == 8'hFF) ? 8'hFF : xs[8] ? 8'h00 : xs[7:0]};
+      endcase
+    // 隨機捨入到 BF16: 低 16 bit 加上亂數後截斷 (進位自然進到指數; 溢位成 inf); DAZ, NaN → qNaN, inf 不變
+    wire [30:0] sr_t = a[i][30:0] + {15'd0, b[i][15:0]};
+    always_comb
+      if (ins.fn != 3'd2)         rng_v[i] = rs[i];
+      else if (a[i][30:23] == 8'hFF) rng_v[i] = (a[i][22:0] != '0) ? 32'h7FC0_0000 : a[i];
+      else if (a[i][30:23] == '0) rng_v[i] = {a[i][31], 31'd0};
+      else                        rng_v[i] = {a[i][31], sr_t[30:16], 16'd0};
+  end
+
+  // ---------------- 亂數 (xorshift32 13 / 17 / 5, 每 lane 一個) ----------------
+  // 每 lane 的常數 K = 0x9E3779B9 × (lane + 1) = reset 值; RAND 讀出目前狀態並前進一步;
+  // SEED: 狀態 ← va ^ K (同一個種子在各 lane 也得到不同序列; 結果為 0 時改用 K, xorshift 不能從 0 出發)
+  function automatic logic [31:0] xs32(input logic [31:0] x);
+    logic [31:0] t;
+    t = x ^ (x << 13);
+    t = t ^ (t >> 17);
+    return t ^ (t << 5);
+  endfunction
+  logic rclk;
+  clock_gate u_rcg (.clk(clk), .en(rng_we || !rst_n), .test_en(test_en), .clk_out(rclk));
+  for (genvar i = 0; i < VL; i++) begin : g_rng
+    localparam logic [31:0] K = 32'(64'h9E37_79B9 * (i + 1));
+    always_ff @(posedge rclk or negedge rst_n)
+      if (!rst_n)                 rs[i] <= K;
+      else if (rng_we && ins.fn[0]) rs[i] <= ((a[i] ^ K) == '0) ? K : a[i] ^ K;
+      else if (rng_we)            rs[i] <= xs32(rs[i]);
   end
 
   // ---------------- 歸約樹 ----------------
@@ -142,6 +208,9 @@ module npu_vec
       VOP_SPLAT: wd = {VL{ins.imm}};
       VOP_RSUM: wd = {VL{ts[2*VL-2]}};
       VOP_TOPK: wd = ins.fn[0] ? tk_i : tk_v;
+      VOP_FMA:  wd = fma_v;
+      VOP_CMP:  wd = cmp_v;
+      VOP_RNG:  wd = rng_v;
       default:  wd = {VL{tm[2*VL-2]}};              // RMAX (NOP / ST / 非法不寫入)
     endcase
 
@@ -160,7 +229,56 @@ module npu_vec
     fp_narrow #(.E(8), .MI(23), .MO(7)) u_na (.a(a[i]), .y(st_bf[i]));
     fp_narrow #(.E(8), .MI(23), .MO(7)) u_nb (.a(b[i]), .y(st_bf[VL+i]));
   end
-  assign wr_data = (ins.fn == 3'd0) ? 512'(a) : 512'(st_bf);
+  // BF16 byte-planar (GEMM 的 A / B 版面): 元素 e (0..31; va → 0..15, vb → 16..31) 在第 g = e / G 組的第 j = e % G 個,
+  //   低位元組在 byte 2gG + j, 高位元組在 2gG + G + j; G = 4 << imm[1:0] (= GEMM 的 N: 4 / 8 / 16 / 32)
+  logic [3:0][511:0] st_pl;
+  for (genvar gc = 0; gc < 4; gc++) begin : g_pl
+    localparam int G = 4 << gc;
+    for (genvar e = 0; e < 2 * VL; e++) begin : g_e
+      assign st_pl[gc][8 * (2 * G * (e / G) + e % G) +: 8]     = st_bf[e][7:0];
+      assign st_pl[gc][8 * (2 * G * (e / G) + G + e % G) +: 8] = st_bf[e][15:8];
+    end
+  end
+  // FP8 (E4M3 / E5M2): 元素 e 的比例 = vd 的第 s 個位元組 (vd 視為 64 byte, lane l 的 byte k = 第 4l + k 個);
+  //   imm[2] = 0: s = e % G (每列 / 每行一個比例, 同 GEMM MX 比例 line 的 byte i); imm[2] = 1: s = 0 (這 32 個元素共用一個比例, 例: MXSC 的廣播結果)
+  wire [VL-1:0][31:0] cv = c;
+  wire [63:0][7:0]    cb = 512'(cv);
+  logic [2*VL-1:0][7:0] h_e4, h_e5, h_b8;
+  for (genvar e = 0; e < 2 * VL; e++) begin : g_q
+    logic [31:0] x;
+    if (e < VL) begin : g_a assign x = a[e]; end
+    else begin : g_b assign x = b[e - VL]; end
+    logic [7:0] sc;
+    always_comb
+      if (ins.imm[2])            sc = cb[0];
+      else
+        unique case (ins.imm[1:0])
+          2'd0:    sc = cb[e % 4];
+          2'd1:    sc = cb[e % 8];
+          2'd2:    sc = cb[e % 16];
+          default: sc = cb[e % 32];
+        endcase
+    fp_small_enc #(.E(4), .M(3), .BIAS(7),  .KMAX(8),  .MAXC(7'h7E), .NANC(8'h7F)) u_e4 (.x(x), .scale(sc), .y(h_e4[e]));
+    fp_small_enc #(.E(5), .M(2), .BIAS(15), .KMAX(15), .MAXC(7'h7B), .NANC(8'h7E)) u_e5 (.x(x), .scale(sc), .y(h_e5[e]));
+    assign h_b8[e] = x[7:0];
+  end
+  wire [255:0] half = (ins.fn == 3'd3) ? 256'(h_e4) : (ins.fn == 3'd4) ? 256'(h_e5) : 256'(h_b8);
+  // 半個 line 的暫存 (資料暫存器, 無 reset; 只在 part[0] = 0 的 ST 寫入)
+  logic [255:0] stg;
+  logic sclk;
+  clock_gate u_scg (.clk(clk), .en(stg_we), .test_en(test_en), .clk_out(sclk));
+  always_ff @(posedge sclk) if (stg_we) begin stg <= half; stg_ln <= ins.line; stg_fn <= ins.fn; end
+  always_ff @(posedge clk or negedge rst_n)        // 有效位元有 reset; 資料 / line / fn 不必
+    if (!rst_n)       stg_v <= 1'b0;
+    else if (stg_we)  stg_v <= 1'b1;
+    else if (stg_use || err_clr) stg_v <= 1'b0;
+  always_comb
+    unique case (ins.fn)
+      3'd0:    wr_data = 512'(a);
+      3'd1:    wr_data = 512'(st_bf);
+      3'd2:    wr_data = st_pl[ins.imm[1:0]];
+      default: wr_data = {half, stg};
+    endcase
 `ifdef FORMAL
   // ---------------- 形式驗證 (SymbiYosys, formal/npu_vec; 模擬時不編入) ----------------
   // 浮點元件以任意值替身取代 (formal/npu_vec/stubs.sv): 只證明控制。檢查器自己從埠解碼指令,
@@ -176,12 +294,24 @@ module npu_vec
     end
   wire [3:0] f_op = ins[76:73];
   wire [2:0] f_fn = ins[72:70];
-  wire       f_ill = f_op > 4'd11 || (f_op == 4'd1 && f_fn == 3'd7) || (f_op == 4'd2 && f_fn > 3'd1) ||
-                     (f_op == 4'd7 && f_fn > 3'd5) || (f_op == 4'd11 && f_fn > 3'd1);
+  wire       f_ill = f_op > 4'd14 || (f_op == 4'd1 && f_fn == 3'd7) || (f_op == 4'd2 && f_fn > 3'd5) ||
+                     (f_op == 4'd7 && f_fn > 3'd5) || (f_op == 4'd11 && f_fn > 3'd1) || (f_op == 4'd12 && f_fn > 3'd3) ||
+                     (f_op == 4'd13 && f_fn > 3'd6) || (f_op == 4'd14 && f_fn > 3'd2);
+  wire f_part0 = ins[58];                                // part[0] (ins[60:58] = part)
   wire f_ld   = ins_valid && !f_ill && f_op == 4'd1;
-  wire f_st   = ins_valid && !f_ill && f_op == 4'd2;
+  // ST 半個 line 的暫存有效位元 (檢查器自己的模型): 前半存入 → 有效; 後半 (合法或不合法) → 用掉
+  logic        f_sv;
+  logic [25:0] f_sln;
+  logic [2:0]  f_sfn;
+  wire f_sth  = ins_valid && !f_ill && f_op == 4'd2 && f_fn >= 3'd3;
+  wire f_bad  = f_fn >= 3'd3 && f_part0 && !(f_sv && f_sln == ins[25:0] && f_sfn == f_fn);
+  always @(posedge clk or negedge rst_n)
+    if (!rst_n) f_sv <= 1'b0;
+    else if (f_sth && ins_ready && !f_part0) begin f_sv <= 1'b1; f_sln <= ins[25:0]; f_sfn <= f_fn; end
+    else if ((f_sth && ins_ready && f_part0) || err_clr) f_sv <= 1'b0;
+  wire f_st   = ins_valid && !f_ill && f_op == 4'd2 && !(f_fn >= 3'd3 && !f_part0) && !f_bad;
   wire f_fire = ins_valid && ins_ready;
-  wire f_wr   = f_fire && !f_ill && f_op != 4'd0 && f_op != 4'd2;
+  wire f_wr   = f_fire && !f_ill && f_op != 4'd0 && f_op != 4'd2 && !(f_op == 4'd14 && f_fn == 3'd1);
   always @(*) begin
     // L2 請求只來自合法的 LD / ST, 位址為指令的 line; ready 跟隨對應的 grant, 其他指令一拍完成
     assert (rd_req == f_ld);
@@ -189,12 +319,17 @@ module npu_vec
     if (f_ld) begin assert (rd_line == ins.line); end
     if (f_st) begin assert (wr_line == ins.line); end
     assert (ins_ready == (f_ld ? rd_gnt : f_st ? wr_gnt : 1'b1));
+    // 歸納用的不變式: RTL 的暫存有效位元 / line / fn 與檢查器的模型一致
+    if (rst_n) begin
+      assert (stg_v == f_sv);
+      if (f_sv) begin assert (stg_ln == f_sln && stg_fn == f_sfn); end
+    end
   end
   // err: reset 清除; 之後 = 前一拍 err 或「前一拍接受了非法指令」
   always @(posedge clk)
     if (f_past) begin
       if (!$past(rst_n) || !rst_n) begin assert (!err); end
-      else begin assert (err == (($past(err) && !$past(err_clr)) || $past(f_fire && f_ill))); end
+      else begin assert (err == (($past(err) && !$past(err_clr)) || $past(f_fire && (f_ill || (f_op == 4'd2 && f_bad))))); end
     end
   // 暫存器檔: 第 r 個暫存器只在前一拍接受了寫入它的指令時改變 (含 reset 期間; 暫存器檔無 reset)
   for (genvar r = 0; r < NV; r++) begin : g_f
@@ -205,6 +340,8 @@ module npu_vec
   always @(posedge clk) begin
     cover (f_past && rst_n && rd_req && !rd_gnt);
     cover (f_past && rst_n && err);
+    cover (f_past && rst_n && f_sth && f_part0 && f_sv && !f_bad && wr_gnt);   // 合法的後半寫入
+    cover (f_past && rst_n && f_sth && f_part0 && f_sv && f_bad);              // 有效暫存但 line / fn 不同
   end
 `endif
 endmodule : npu_vec

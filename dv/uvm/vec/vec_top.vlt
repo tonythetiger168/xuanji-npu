@@ -1,0 +1,3 @@
+`verilator_config
+// cocotb 只需要頂層可存取 (取代 runner 預設的 --public-flat-rw: 全設計 public 時 ICG 衍生時脈會與 clk 上的正反器競爭)
+public_flat_rw -module "vec_top" -var "*"
