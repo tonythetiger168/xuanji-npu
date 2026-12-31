@@ -693,6 +693,7 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
     if (d[7:0] inside {{NPU_XD_VER, NPU_XOP_GEMM}, {NPU_XD_VER, NPU_XOP_DMA}} && !rnd(88)) d[7:4] = NPU_XD_VER + 4'(ur(1, 15));
     d[31:16] = 16'(k); d[15] = rnd(25);
     if ((x_dir > 0 && x_dir % 4 == 3) || x_gonly) begin d[7:0] = {NPU_XD_VER, NPU_XOP_GEMM}; d[15] = 1'b0; end
+    if (x_dir == 7) d[7:4] = NPU_XD_VER + 4'(ur(1, 15));    // 定向: 版本不符的 XGEMM → NOP
     d[160 +: 32] = {16'($urandom()), 16'(nt)}; d[192 +: 32] = {6'($urandom()), 26'(bts)}; d[224 +: 32] = {6'($urandom()), 26'(cts)};
     nb = ((nt == 0) ? 1 : nt);
     gcv = d[15] && d[7:0] == {NPU_XD_VER, NPU_XOP_GEMM} && rnd(75);
@@ -766,8 +767,8 @@ module npu_ss_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB 
       n1 = tr ? (rnd(90) ? N * ur(1, 2) : N + 1) : ur(1, 5); if (x_dir > 0 && tr) n1 = (x_dir % 4 == 0) ? N * ur(1, 2) + ur(1, N - 1) : N;
       d = {16{$urandom()}};
       d[7:0] = {NPU_XD_VER, NPU_XOP_DMA}; d[8] = st;
-      if (rnd(8) || x_dir == 6) d[7:4] = NPU_XD_VER + 4'(ur(1, 15));   // 描述子版本不符 → NOP (定向: x_dir = 6)
- d[10:9] = (!st && rnd(40)) ? 2'(ur(1, 3)) : 2'd0; if (tr && rnd(85)) d[10:9] = 2'd0;
+      if (rnd(8)) d[7:4] = NPU_XD_VER + 4'(ur(1, 15));        // 描述子版本不符 → NOP
+      d[10:9] = (!st && rnd(40)) ? 2'(ur(1, 3)) : 2'd0; if (tr && rnd(85)) d[10:9] = 2'd0;
       d[11] = tr; m = (d[10:9] != 0 && !st) ? 2 : 1;
       d[96 +: 16] = (n0 == 1 && rnd(50)) ? 16'd0 : 16'(n0); d[112 +: 16] = (n1 == 1 && rnd(50)) ? 16'd0 : 16'(n1);
       d[160 +: 32] = {16'($urandom()), (n2 == 1 && rnd(50)) ? 16'd0 : 16'(n2)};
