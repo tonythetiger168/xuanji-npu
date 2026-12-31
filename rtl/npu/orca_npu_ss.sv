@@ -401,6 +401,7 @@ module orca_npu_ss
     if (g_vec) assert (head.k != '0);
     if (x_rdy && !x_gemm && !x_dma) assert (h_nop);             // XCMD: 未知 xop / K = 0 / 不合法的卷積 / 不合法的 XDMA → NOP
     if (q_pop && h_x) assert (x_st == X_RDY);                   // XCMD 只在描述子讀到後分派
+    if (q_hv && head.op == NPU_OP_XCMD && !x_en) assert (h_nop);   // XCMD_CTL.EN = 0: op 7 = 舊的 NOP
     if (x_st != X_IDLE) assert (q_hv && head.op == NPU_OP_XCMD && x_en_r);   // 讀描述子 / 等分派期間, 佇列頭一直是啟用中的 XCMD (EN 切換不會讓它變 NOP)
     if (g_llm) assert (!h_nop);
     if (q_pop && head.wt) assert (oc == '0);

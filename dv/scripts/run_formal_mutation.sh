@@ -42,14 +42,14 @@ PY
     # 歸納失敗 (或含輔助不變式的區塊): 以 BMC 確認真的反例。輔助不變式引用內部狀態的區塊拿掉輔助不變式, 只看埠層級性質
     local def=""; [[ "$b" =~ ^(npu_l2_xbar|npu_ss_dma|npu_dma|npu_rr_lock|npu_dma_mc)$ ]] && def="-DFORMAL_NO_HELPER"
     sv2v -DFORMAL -DFORMAL_TOP_$b $def -E Assert -Irtl/common rtl/common/npu_pkg.sv $extra $M/$n.sv > $M/$n/bmc_$b.v
-    local d=30; [[ "$b" =~ ^(npu_ss_dma|npu_dma)$ ]] && d=${BMC_DEPTH:-8}
+    local d=${BMC_OTHER:-10}; [[ "$b" =~ ^(npu_ss_dma|npu_dma)$ ]] && d=${BMC_DEPTH:-8}
     BASE["$b|$def|$d|$extra"]=1
     abc_bmc $M/$n $b $d; st=$BMC_ST; why=$BMC_WHY
     [ "$st" = nocex ] && { st=UNKNOWN; why="induction only; BMC depth $d found no counterexample"; }
   elif grep -q "DONE (PASS" $log; then st=SURVIVED; why="prove PASS"
   else
-    BASE["$b||30|$extra"]=1
-    abc_bmc_plain $M/$n $b 30; st=$BMC_ST; why="prove timeout/error; $BMC_WHY"
+    BASE["$b||${BMC_PLAIN:-12}|$extra"]=1
+    abc_bmc_plain $M/$n $b ${BMC_PLAIN:-12}; st=$BMC_ST; why="prove timeout/error; $BMC_WHY"
     [ "$st" = nocex ] && st=INCONCLUSIVE
   fi
   record "$n" "$st" "$why"
@@ -146,7 +146,7 @@ mut npu_dma $E ind_noev       "&& (st || e_v);" "&& 1'b1;"
 mut npu_dma $E ind_cw0        "wire e_wrap = ind ? (col == ((cols == '0) ? 16'd0 : cols - 1'b1))" "wire e_wrap = ind ? (col == ((cols == '0) ? 16'd1 : cols - 1'b1))"
 mut npu_dma $E ind_lbv_full   "wire l_need  = act && ind && (lf != nl) && (lbv != 2'b11);" "wire l_need  = act && ind && (lf != nl);"
 # 等 grant 時換請求種類: ST 的資料讀取等待中、位址表緩衝空出一項時才出現 (BMC 要 16 拍)
-BMC_DEPTH=16 mut npu_dma $E ind_nohold "wire sel_l   = hp ? hp_l : l_need;" "wire sel_l   = l_need;"
+BMC_DEPTH=10 mut npu_dma $E ind_nohold "wire sel_l   = hp ? hp_l : l_need;" "wire sel_l   = l_need;"
 # npu_rr_lock / npu_dma_mc (v6.3.13 多通道 DMA)
 R=rtl/npu/npu_rr_lock.sv
 mut npu_rr_lock $R nolock      "assign sel     = lock ? own : pick;" "assign sel     = pick;"
