@@ -50,12 +50,12 @@ PY
     local def=""; [[ "$b" =~ ^(npu_l2_xbar|npu_ss_dma|npu_dma|npu_rr_lock|npu_dma_mc)$ ]] && def="-DFORMAL_NO_HELPER"
     sv2v -DFORMAL -DFORMAL_TOP_$b $def -E Assert -Irtl/common rtl/common/npu_pkg.sv $extra $M/$n.sv > $M/$n/bmc_$b.v
     local d=${BMC_OTHER:-10}; [[ "$b" =~ ^(npu_ss_dma|npu_dma)$ ]] && d=${BMC_DEPTH:-8}
-    BASE["$b|$def|$d|$extra"]=1
+    BASE["$b|$def|$d|$extra|$f"]=1
     abc_bmc $M/$n $b $d; st=$BMC_ST; why=$BMC_WHY
     [ "$st" = nocex ] && { st=UNKNOWN; why="induction only; BMC depth $d found no counterexample"; }
   elif grep -q "DONE (PASS" $log; then st=SURVIVED; why="prove PASS"
   else
-    BASE["$b||${BMC_PLAIN:-12}|$extra"]=1
+    BASE["$b||${BMC_PLAIN:-12}|$extra|$f"]=1
     abc_bmc_plain $M/$n $b ${BMC_PLAIN:-12}; st=$BMC_ST; why="prove timeout/error; $BMC_WHY"
     [ "$st" = nocex ] && st=INCONCLUSIVE
   fi
@@ -93,6 +93,8 @@ classify_abc() {   # log rc depth -> BMC_ST, BMC_WHY
     BMC_ST=killed; BMC_WHY="BMC counterexample ($(grep -oE 'frame [0-9]+' $log | head -1), witness cex.aiw)"
   elif [ "$rc" -eq 0 ] && grep -qE "^No output asserted in $d frames\." $log; then
     BMC_ST=nocex; BMC_WHY="no counterexample in all $d frames"
+  elif [ "$rc" -eq 0 ] && grep -qE "^Explored all reachable states after completing [0-9]+ frames\." $log && ! grep -q "was asserted" $log; then
+    BMC_ST=nocex; BMC_WHY="all reachable states explored ($(grep -oE 'completing [0-9]+ frames' $log | head -1)), no counterexample"
   else BMC_ST=INCONCLUSIVE; BMC_WHY="abc rc=$rc, no counterexample and depth $d not completed (abc.log)"; fi
 }
 abc_bmc() {   # dir block depth: 用 bmc_<block>.v (可能拿掉輔助不變式)
@@ -126,6 +128,8 @@ if [ -n "${SELFTEST:-}" ]; then
   chk "No output asserted in 8 frames." 124 8 INCONCLUSIVE "timeout rc"
   chk "Cannot open input file" 0 8 INCONCLUSIVE "tool error"
   chk "" 1 8 INCONCLUSIVE "empty log"
+  chk "Explored all reachable states after completing 2 frames.  Time = 70 sec" 0 12 nocex "state space exhausted before depth"
+  chk "Explored all reachable states after completing 2 frames." 124 12 INCONCLUSIVE "exhausted but rc != 0"
   # manifest: 正向 (剛寫好要驗得過、不含自己), 負向 (改內容 / 刪檔都要驗不過)
   M=$T; mkdir -p $T/m/sub; echo a > $T/m/x.log; echo b > $T/m/sub/cex.aiw; mkman m > /dev/null
   vm() { (cd $T && sha256sum --quiet --strict -c m/manifest.txt > /dev/null 2>&1); }
@@ -280,9 +284,9 @@ mut orca_npu_ss $T vec_oc      "if (v_take) vec_id <= head.id;" "if (g_vec) vec_
 # 基準: 每個實際用過的 BMC 設定 (區塊 × 輔助不變式 × 深度 × 檔案) 在不植入錯誤時必須跑滿深度且沒有反例, 否則該設定下的 BMC kill 不可信
 nb=0
 for key in "${!BASE[@]}"; do
-  IFS='|' read -r b def d extra <<< "$key"; nb=$((nb + 1))
+  IFS='|' read -r b def d extra f <<< "$key"; nb=$((nb + 1))
   bd=$M/base.$b.${def:+nohelper.}d$d; mkdir -p $bd
-  sv2v -DFORMAL -DFORMAL_TOP_$b $def -E Assert -Irtl/common rtl/common/npu_pkg.sv $extra rtl/npu/$b.sv > $bd/bmc_$b.v
+  sv2v -DFORMAL -DFORMAL_TOP_$b $def -E Assert -Irtl/common rtl/common/npu_pkg.sv $extra $f > $bd/bmc_$b.v || { echo "baseline $b: sv2v FAIL"; surv=1; }
   abc_bmc $bd $b $d
   if [ "$BMC_ST" = nocex ]; then st=baseline-ok; else st=baseline-FAIL; surv=1; fi
   echo "baseline $b ${def:-with-helpers} depth $d: $st ($BMC_WHY)"
