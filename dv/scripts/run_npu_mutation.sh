@@ -29,7 +29,7 @@ PY
   case $f in
     $PM) pm=$M/$n.sv ;; $MMA) mma=$M/$n.sv ;; $CU) cu=$M/$n.sv ;; $XB) xb=$M/$n.sv ;; $CORE) core=$M/$n.sv ;;
   esac
-  local src="rtl/common/npu_pkg.sv rtl/common/clock_gate.sv rtl/fp/fp_from_int.sv rtl/fp/fp_add.sv $pm $mma dv/npu/npu_mma_sva.sv"
+  local src="rtl/common/npu_pkg.sv rtl/common/clock_gate.sv rtl/fp/fp_from_int.sv rtl/fp/fp_add.sv rtl/fp/fp_narrow.sv rtl/fp/fp_small_enc.sv $pm $mma dv/npu/npu_mma_sva.sv"
   case $f in
     $PM)  top=npu_pe_mac_tb; src="rtl/fp/fp_add.sv $pm dv/npu/npu_pe_mac_tb.sv"; args="+n=200000" ;;   # 單元測試 (FP8 / INT8 窮舉)
     $MMA) top=npu_mma_tb; src="$src dv/npu/npu_mma_tb.sv"; args="+tiles=$((NT * 2))" ;;
@@ -102,9 +102,9 @@ mut first_stuck   $MMA "        first <= 1'b0;" "        first <= first;"       
 # ---- npu_gemm_cu ----
 mut cu_aptr_stuck $CU "a_ptr <= a_ptr + 1'b1; fa <= fa - 1'b1; end" "a_ptr <= a_ptr; fa <= fa - 1'b1; end"   # A line 指標不前進
 mut cu_pop_early  $CU "wire pop  = feed && (step == SW'(SPL - 1) || mma_in_last);" "wire pop  = feed && (step == SW'(SPL - 2) || mma_in_last);"  # 提早換 line
-mut cu_wr_early   $CU "W_WR: if (wr_gnt) begin" "W_WR: if (wr_gnt || wr_req) begin"                         # 未拿到寫入 grant 就結束該 line
+mut cu_wr_early   $CU "W_WR: if (w_ack) begin" "W_WR: if (w_ack || wr_req) begin"                         # 未拿到寫入 grant 就結束該 line
 # ---- 累加 (v6.3.14) ----
-mut cu_acc_nosum  $CU "assign wr_data   = (m_w || p_w) ? wr_mx : x_w ? wr_sum : wr_d;" "assign wr_data   = (m_w || p_w) ? wr_mx : wr_d;"   # 累加命令不加舊值
+mut cu_acc_nosum  $CU "(wst == W_OB) ? ob_line : (m_w || p_w) ? wr_mx : x_w ? wr_sum : wr_d;" "(wst == W_OB) ? ob_line : (m_w || p_w) ? wr_mx : wr_d;"   # 累加命令不加舊值
 mut cu_acc_pend   $CU "x_pend <= x_cmd;" "x_pend <= cmd_acc;"                                                     # 累加旗標取自埠上 (下一個命令)
 mut cu_acc_lock   $CU "assign w_sel = w_rq && !lk_f;" "assign w_sel = w_rq;"                                       # 搶走取線器未完成的請求
 mut cu_acc_skiprd $CU "          wst <= o_nxt;" "          wst <= (o_nxt == W_RD) ? W_WR : o_nxt;"             # 累加不讀舊值 (o_line 為上一次的)
@@ -113,7 +113,7 @@ mut cu_acc_fb     $CU "else if (g0f) f_b <= cv_r ? !sel_b : ~f_b;" "else if (rd_
 mut cu_acc_line   $CU "assign rd_line = w_sel ? w_line : f_ln0;" "assign rd_line = f_ln0;"                           # 讀舊值的位址錯
 # 浮點命令 (v6.3.16)
 mut cu_fp_pend    $CU "p_pend <= p_cmd;" "p_pend <= cmd_fp;"                                                   # 浮點旗標取自埠上 (下一個命令)
-mut cu_fp_wr      $CU "assign wr_data   = (m_w || p_w) ? wr_mx : x_w ? wr_sum : wr_d;" "assign wr_data   = m_w ? wr_mx : x_w ? wr_sum : wr_d;"   # 浮點累加用整數加法
+mut cu_fp_wr      $CU "(wst == W_OB) ? ob_line : (m_w || p_w) ? wr_mx : x_w ? wr_sum : wr_d;" "(wst == W_OB) ? ob_line : m_w ? wr_mx : x_w ? wr_sum : wr_d;"   # 浮點累加用整數加法
 mut cu_fp_cvt     $CU "assign f = p_w ? wr_d[32 * e +: 32] : fi;" "assign f = fi;"                              # 浮點結果又做 INT → FP 轉換
 mut cu_fp_infnan  $CU "else if (f[30:23] == '0 || f[30:23] == '1) gs = f;" "else if (f[30:23] == '0) gs = f;"    # MX 縮放 inf / NaN
 mut cu_fp_bf      $CU ".bf(nx ? bf_r : cmd_bf)," ".bf(nx ? bf_r : 1'b0),"                                    # BF16 旗標未傳到 npu_mma
@@ -121,7 +121,7 @@ mut cu_fp_bf      $CU ".bf(nx ? bf_r : cmd_bf)," ".bf(nx ? bf_r : 1'b0),"       
 mut cu_mx_off     $CU "assign g = m_w ? gs : f;" "assign g = f;"                                         # MX 命令不乘比例
 mut cu_mx_pend    $CU "m_pend <= m_cmd;" "m_pend <= cmd_mx;"                                                   # MX 旗標取自埠上 (下一個命令)
 mut cu_mx_spend   $CU "s_pend <= s_cmd;" "s_pend <= cmd_s_line;"                                               # 比例 line 取自埠上
-mut cu_mx_nosc    $CU "W_IDLE: if (take) wst <= m_pend ? W_SC : W_OUT;" "W_IDLE: if (take) wst <= W_OUT;"       # 閒置後的 MX 命令不讀比例
+mut cu_mx_nosc    $CU "W_IDLE: if (take) wst <= w_st0;" "W_IDLE: if (take) wst <= W_OUT;"                         # 閒置後的 MX / FP8 輸出命令不讀比例
 # 多 tile + scratchpad (v6.3.18)
 mut cu_spm_idx    $CU "always_ff @(posedge clk) if (s_we) spm[s_idx] <= a_dat;" "always_ff @(posedge clk) if (s_we) spm[s_idx + 1'b1] <= a_dat;"   # SPM 位址差一
 mut cu_spm_nowr   $CU "wire   s_we = a_gnt && u_spm && !a_spm;" "wire   s_we = 1'b0;"                          # tile 0 不寫 SPM
@@ -129,9 +129,9 @@ mut cu_spm_l2     $CU "t_left <= t_left - 1'b1; a_spm <= u_spm;" "t_left <= t_le
 mut cu_spm_cap    $CU "u_spm <= cmd_spm && ((32'(cmd_k) + SPL - 1) / SPL <= SPM_L);" "u_spm <= cmd_spm;"          # A 超過容量仍用 SPM
 mut cu_bts        $CU "b_ptr <= b_base + bts; b_base <= b_base + bts;" "b_ptr <= b_base + bts; b_base <= b_base;"   # B tile 位移不累加
 mut cu_cts        $CU "c_cmd <= c_cmd + cts;" "c_cmd <= c_cmd;"                                                 # C tile 位移不累加
-mut cu_early_done $CU "assign w_end = f_w ? W_DONE" "assign w_end = 1'b1 ? W_DONE"                               # 最後 tile 前就 done
+mut cu_early_done $CU "assign w_end   = f_w ? W_DONE" "assign w_end   = 1'b1 ? W_DONE"                               # 最後 tile 前就 done
 mut cu_nxt_aptr   $CU "a_ptr <= a_base; b_ptr <= b_base + bts;" "b_ptr <= b_base + bts;"                         # F_NXT 不重載 A 指標
-mut cu_tend_ptr   $CU "if (!t_end) begin c_ptr <= c_ptr + 1'b1;" "if (1'b1) begin c_ptr <= c_ptr + 1'b1;"        # t_end 拍仍前進 C 指標 (蓋掉下一個 tile 的起點)
+mut cu_tend_ptr   $CU "if (!t_end && !o_w) c_ptr <= c_ptr + 1'b1;" "if (!o_w) c_ptr <= c_ptr + 1'b1;"            # t_end 拍仍前進 C 指標 (蓋掉下一個 tile 的起點)
 mut cu_tleft      $CU "F_RUN: if (feed_last) fst <= (t_left != '0) ? F_NXT : F_IDLE;" "F_RUN: if (feed_last) fst <= (t_left > 16'd1) ? F_NXT : F_IDLE;"   # 少算一個 tile
 # 卷積 (v6.3.18)
 mut cu_cv_s2      $CU "assign cv_vec[j] = s2_r ? wsh[16 * j +: 8] : wsh[8 * j +: 8];" "assign cv_vec[j] = wsh[8 * j +: 8];"   # 步距 2 取錯 byte
@@ -142,9 +142,10 @@ mut cu_cv_nl      $CU "if (rl == cv_nl) begin rl <= '0; f_ok <= 1'b1; end" "if (
 mut cu_cv_shift   $CU "wsh <= wsh >> 8; g_left" "wsh <= wsh; g_left"                                               # 位移器不右移
 mut cu_cv_trunc   $CU "g_left <= (kf_left < 16'(kw_r)) ? 3'(kf_left) : kw_r;" "g_left <= kw_r;"                     # K 截斷不處理
 mut cu_cv_tx      $CU "tb + (s2_r ? 32'(2 * N) : 32'(N));" "tb + 32'(N);"                                        # 同列下一個 tile 的起點不乘 S
-mut cu_mx_nosc2   $CU "W_DONE: if (take) wst <= m_pend ? W_SC : W_OUT;" "W_DONE: if (take) wst <= W_OUT;"       # 連續命令時不讀比例 (用上一個的)
+mut cu_mx_nosc2   $CU "W_DONE: if (take) wst <= w_st0;" "W_DONE: if (take) wst <= W_OUT;"       # 連續命令時不讀比例 (用上一個的)
 mut cu_mx_scgnt   $CU "W_SC: if (w_gnt) begin" "W_SC: if (rd_gnt[0]) begin"                                     # 把取線器的 grant 當成比例讀取
-mut cu_mx_line    $CU "wire [25:0]  w_line = (wst == W_SC) ? s_w : c_ptr;" "wire [25:0]  w_line = c_ptr;"       # 比例 line 位址錯
+[ $N -ge 8 ] && mut cu_of_sognt   $CU "W_SO: if (w_gnt) begin" "W_SO: if (rd_gnt[0]) begin"                                     # 把取線器的 grant 當成讀 FP8 輸出比例
+mut cu_mx_line    $CU "w_line = (wst == W_SC) ? s_w : (wst == W_SO) ? os_w : c_ptr;" "w_line = (wst == W_SO) ? os_w : c_ptr;"   # 比例 line 位址錯
 mut cu_mx_sb      $CU "sc_b[i] <= rd_data[0][256 + 8 * i +: 8];" "sc_b[i] <= rd_data[0][8 * i +: 8];"           # sb 取錯 byte
 mut cu_mx_ij      $CU "sc_a[RW'({w_ln, 4'(e)} >> RW)], eb = sc_b[RW'({w_ln, 4'(e)})];" "sc_a[RW'({w_ln, 4'(e)})], eb = sc_b[RW'({w_ln, 4'(e)} >> RW)];"  # 列 / 欄比例對調
 # (take 時 w_ln 不歸零是等價 mutant: 每個命令恰好寫 N*N/16 個 line, w_ln 為 log2 寬, 寫完自然回到 0; 中途 reset 也清除)
@@ -164,6 +165,30 @@ mut cu_last       $CU "assign mma_in_last   = (k_left == 16'd1);" "assign mma_in
 mut cu_fleft      $CU "fa <= FW'((32'(cmd_k) + SPL - 1) / SPL);" "fa <= FW'((32'(cmd_k) + SPL - 1) / SPL + 1);"   # A 多讀一個 line (帳目錯)
 mut cu_bsel       $CU "assign b_vec         = buf_b[rptr][step * N * 8 +: N * 8];" "assign b_vec         = buf_b[wb][step * N * 8 +: N * 8];"  # 讀錯緩衝槽
 mut cu_have       $CU "assign have          = (a_cnt != '0) && (b_cnt != '0);" "assign have          = (a_cnt != '0);"  # B 未到齊就餵入
+# 輸出格式 (v6.3.19, BF16 planar / FP8; N >= 8)
+if [ $N -ge 8 ]; then
+  mut of_ot       $CU "r = ot_w ? j : i; c = ot_w ? i : j;" "r = i; c = j;"                                              # A 版面不轉置
+  mut of_bf_swap  $CU "ob[OBW'(r) * OBW'(2 * N) + OBW'(c)]     <= ob_v[e][7:0];" "ob[OBW'(r) * OBW'(2 * N) + OBW'(c)]     <= ob_v[e][15:8];"   # BF16 低位元組放錯
+  mut of_so_sel   $CU "wire [7:0]  so = ot_w ? so_a[" "wire [7:0]  so = !ot_w ? so_a["                                     # FP8 比例列 / 欄用反
+  mut of_so_byte  $CU "so_b[i] <= rd_data[0][256 + 8 * i +: 8]; end" "so_b[i] <= rd_data[0][8 * i +: 8]; end"            # 欄比例取錯 byte
+  mut of_e45      $CU "{8'h00, of_w[0] ? q5 : q4}" "{8'h00, of_w[0] ? q4 : q5}"                                          # E4M3 / E5M2 選反
+  mut of_nol      $CU "wire  o_last = o8_w ? (o_ln == OLW'(N * N / 64 - 1))" "wire  o_last = 1'b0 ? (o_ln == OLW'(N * N / 64 - 1))"   # FP8 寫出 BF16 的 line 數
+  mut of_noso     $CU "assign w_st0 = m_pend ? W_SC : o8_pend ? W_SO : W_OUT;" "assign w_st0 = m_pend ? W_SC : W_OUT;"   # FP8 不讀輸出比例 (非 MX)
+  mut of_sc_so    $CU "wst <= o8_w ? W_SO : W_OUT;" "wst <= W_OUT;"                                                      # MX 之後不讀輸出比例
+  mut of_acc      $CU "x_cmd <= cmd_acc && ((cmd_of & OFM) == 2'd0);" "x_cmd <= cmd_acc;"                                 # 輸出格式仍累加
+  mut of_wrl2     $CU "assign wr_req    = (wst == W_WR && !o_w) || (wst == W_OB);" "assign wr_req    = (wst == W_WR) || (wst == W_OB);"   # W_WR 仍寫 L2 (FP32)
+  mut of_pend     $CU "of_pend <= of_cmd;" "of_pend <= cmd_of;"                                                           # 輸出格式取自埠上 (下一個命令)
+  mut of_ot_pend  $CU "ot_pend <= ot_cmd;" "ot_pend <= cmd_ot;"                                                           # 版面取自埠上
+  mut of_os_pend  $CU "os_pend <= os_cmd;" "os_pend <= cmd_os_line;"                                                      # 輸出比例 line 取自埠上
+  mut of_obptr    $CU "          if (!t_end) c_ptr <= c_ptr + 1'b1;" "          if (1'b0) c_ptr <= c_ptr + 1'b1;"         # W_OB 不前進 line 位址
+  mut of_tend     $CU " || (wst == W_OB && wr_gnt && o_last)" ""                                                          # 多 tile: W_OB 寫完不接下一個 tile
+  mut of_ln_rst   $CU "o_ln <= o_last ? '0 : o_ln + 1'b1;" "o_ln <= o_ln + 1'b1;"                                          # 輸出 line 計數不歸零
+  mut of_wack     $CU "wire   w_ack     = (wst == W_WR) && (o_w || wr_gnt);" "wire   w_ack     = (wst == W_WR) && wr_gnt;"   # 轉換時仍等寫入 grant (卡死)
+  mut of_src      $CU "u_bf (.a(g), .y(h));" "u_bf (.a(f), .y(h));"                                                       # BF16 轉換用未乘 MX 比例的值
+  mut of_sel      $CU "assign wr_data   = (wst == W_OB) ? ob_line :" "assign wr_data   = 1'b0 ? ob_line :"                 # W_OB 寫出 FP32
+else
+  mut of_n4       $CU "of_cmd <= cmd_of & OFM;" "of_cmd <= cmd_of;"                                                # Nano 未忽略輸出格式
+fi
 if [ $N -eq 32 ]; then   # 雙讀取埠 (RP = 2) 與一列兩個 C line
   mut cu_no_rgnt  $CU "assign a_gnt = g0f; assign b_gnt = rd_gnt[1];" "assign a_gnt = rd_req[0] && !w_sel; assign b_gnt = rd_gnt[1];"  # A 埠不等讀取 grant
   mut cu_overflow $CU "assign a_req = run && !a_spm && (fa != '0) && (a_cnt != (PW+1)'(PF));" "assign a_req = run && !a_spm && (fa != '0);"  # A 緩衝滿仍預取
@@ -196,6 +221,8 @@ mut core_gate      $CORE "assign cu_en[i] = cu_busy[i] || cu_v[i];" "assign cu_e
 mut core_dack      $CORE "assign cu_dack    = ~cpl_pend;" "assign cu_dack    = '1;"                              # 待回報槽未空就接受完成 (遺失)
 [ $NCU -gt 1 ] && mut core_idle_1st  $CORE "assign cu_cand    = (cu_idle != '0) ? cu_idle : cu_free;" "assign cu_cand    = cu_free;"  # 不優先閒置 CU (NCU = 1 時等價)
 mut core_fp        $CORE ".cmd_fp(head.fp)," ".cmd_fp(head.mx),"                                # 浮點旗標傳錯
+[ $N -ge 8 ] && mut core_of  $CORE ".cmd_ot(head.ot)," ".cmd_ot(1'b0),"                         # 輸出版面未傳到 CU
+[ $N -ge 8 ] && mut core_os  $CORE "of: cmd_of, ot: cmd_ot, os: cmd_os_line}" "of: cmd_of, ot: cmd_ot, os: cmd_s_line}"   # FP8 輸出比例 line 用成 MX 比例 line
 mut core_mx        $CORE ".cmd_mx(head.mx)," ".cmd_mx(1'b0),"                                       # MX 旗標未傳到 CU
 mut core_sl        $CORE ".cmd_s_line(head.sl)," ".cmd_s_line(head.c),"                               # 比例 line 傳錯
 mut core_q_full    $CORE "assign cmd_ready = (q_cnt != (QW+1)'(QD));" "assign cmd_ready = 1'b1;"                # 佇列滿仍收命令

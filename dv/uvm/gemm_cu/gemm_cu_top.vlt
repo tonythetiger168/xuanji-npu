@@ -1,0 +1,4 @@
+`verilator_config
+// cocotb 只需要頂層的埠 / 時脈可存取 (取代 runner 預設的 --public-flat-rw: 全設計 public 時
+// npu_mma 列級 ICG 的衍生時脈會與 clk 上的正反器競爭, 破壞 skew 與 PE 旗標的對齊)
+public_flat_rw -module "gemm_cu_top" -var "*"

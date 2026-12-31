@@ -10,6 +10,8 @@
 //   +long: 單一長命令 (K >= 32768, A / B 位址超出 L2 容量而折返), 參考值由 L2 行為模型後門讀取計算。
 //   v6.3.15: 約 1/4 的命令為 MX (FP32 C, 比例 line 緊接在 C 之後; 參考函式 dv/npu/npu_mx_ref.svh)。
 //   v6.3.16: 約 1/4 的命令為浮點 (FP8 / BF16; dv/npu/npu_fp_ref.svh), 與 MX / 累加獨立隨機。
+//   v6.3.19: N >= 8 時約 1/4 的命令輸出格式 of = 1..3 (BF16 planar / FP8; 版面隨機, FP8 輸出比例 line 緊接在 MX 比例 line 之後),
+//   cmd_acc 隨機 (CU 忽略), 參考 dv/npu/npu_of_ref.svh; N = 4 時 cmd_of 隨機 (忽略)。
 //   效能計數器寫入: 每個 batch 前隨機寫入 (含接近 2^48 的值, 驗證進位與環繞), 檢查之後的增量。
 //   +perf: 效能量測 — 預先載入 2×NCU 個長命令 (K 取 slot 能容納的最大值) 後一次送出,
 //          量測 MAC 利用率 = perf_steps / (perf_busy × NCU), 須 >= +min_util (百分比, 預設 0)。
@@ -18,6 +20,7 @@
 // plusargs: +seed=N  +cmds=N (預設 200)  +perf [+perf_k=K]  +min_util=P  +long  +smoke (+cmds=N 筆的單一 batch)
 //=============================================================================
 `include "npu_fp_ref.svh"
+`include "npu_of_ref.svh"
 module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int NB = 4, parameter int DEPTH = 1024);
   import npu_pkg::*;
   localparam int QD = 4;                                  // 與 npu_core 預設一致
@@ -43,6 +46,9 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
   logic [23:0] cmd_cp = '0;
   logic [2:0]  cmd_kh = 3'd1, cmd_kw = 3'd1;
   logic [15:0] cmd_ntx = '0;
+  logic [1:0]  cmd_of = '0;
+  logic        cmd_ot = 1'b0;
+  logic [25:0] cmd_os_line = '0;
   logic [7:0] cmd_id = '0;
   logic [25:0] cmd_a_line = '0, cmd_b_line = '0, cmd_c_line = '0;
   logic [15:0] cmd_k = 16'd1;
@@ -63,10 +69,12 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
   //   與一般 GEMM 相同 (CU 的視窗路徑經過 npu_core 佇列); 其他命令的卷積欄位隨機 (經過佇列, 被忽略)
   // v6.3.18 多 tile: nt > 1 時 B tile 位移 = 0 (每個 tile 同一個 B, 結果相同)、不累加, C tile 間隔 cts; spm 隨機
   typedef struct { int k; bit sa, sb, acc, mx, fp, bf; int slot, ns; logic [25:0] a, b, c, s; logic [31:0] C [];
-                   int nt; logic [25:0] bts, cts; bit spm; bit cv; int xo; } rec_t;   // xo: 卷積時 B 起點在 line 內的 byte 位移
+                   int nt; logic [25:0] bts, cts; bit spm; bit cv; int xo;   // xo: 卷積時 B 起點在 line 內的 byte 位移
+                   int of, of_drv; bit ot, acc_drv; logic [25:0] os; logic [7:0] O []; } rec_t;
   rec_t inflight [int];                 // id -> 記錄
   bit   pend_ids [int];                 // 已準備、尚未送出的 id
   bit   slot_busy [NSLOT];
+  int unsigned n_of = 0;
   int unsigned seed, ncmds, n_ok = 0, n_err = 0, n_rst = 0, n_issued = 0;
   longint k_sum = 0;                    // 本次 reset 以來所有已完成命令的 K 總和 (= perf_steps)
   bit rst_fired;
@@ -151,14 +159,17 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
     r.cv = !perf_mode && (r.nt == 1) && (ur(0, 4) == 0);   // 效能量測只用一般 GEMM (卷積的 B 與 A 共用讀埠, 另行量測)
     // 卷積: B 從 line 內 byte 位移 xo (1..63) 開始 (B 多佔 1 個 line), 與一般 GEMM 讀到的資料不同
     r.xo = r.cv ? ur(1, 63) : 0;
-    off = ur(0, ns * SLOT - 2 * al - int'(r.cv) - (r.nt - 1) * int'(r.cts) - CL - 1);   // slot 內隨機起點: A / B / C / 比例 line 落在不同 bank
+    off = ur(0, ns * SLOT - 2 * al - int'(r.cv) - (r.nt - 1) * int'(r.cts) - CL - 2);   // slot 內隨機起點: A / B / C / 比例 line 落在不同 bank (比例 line 之後還有 FP8 輸出比例 line)
     r.k = k; r.sa = 1'($urandom()); r.sb = 1'($urandom()); r.slot = s; r.acc = (r.nt == 1) && (ur(0, 2) == 0);   // 1/3 累加 (C += A × B)
     r.mx = (ur(0, 3) == 0); r.fp = (ur(0, 3) == 0); r.bf = 1'($urandom());   // bf 在整數命令也隨機 (應被忽略)
+    r.of_drv = (!perf_mode && ur(0, 3) == 0) ? ur(1, 3) : 0; r.of = (N >= 8) ? r.of_drv : 0; r.ot = 1'($urandom());
+    r.acc_drv = (r.of != 0) ? 1'($urandom()) : r.acc; if (r.of != 0) r.acc = 0;   // 輸出格式 ≠ 0: 累加被忽略
     // 低位: slot 內位置; 高位 (xbar 只解碼低 LB bit) 各自隨機 — 涵蓋 CU / xbar 位址的所有位元
     r.a = 26'(s * SLOT + off); r.b = r.a + 26'(al); r.c = r.b + 26'(al + int'(r.cv));
     r.s = r.c + 26'((r.nt - 1) * int'(r.cts) + CL);
     r.a[25:LB] = (25 - LB + 1)'($urandom()); r.b[25:LB] = (25 - LB + 1)'($urandom()); r.c[25:LB] = (25 - LB + 1)'($urandom());
     r.s[25:LB] = (25 - LB + 1)'($urandom());
+    r.os = r.s + 26'(1); r.os[25:LB] = (25 - LB + 1)'($urandom());
     A = new[N]; B = new[k];
     foreach (A[i]) begin A[i] = new[k]; foreach (A[i][kk]) A[i][kk] = pick(mode); end
     foreach (B[kk]) begin B[kk] = new[N]; foreach (B[kk][j]) B[kk][j] = pick(mode); end
@@ -205,6 +216,21 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
       r.C[i * N + j] = fpr_elem(r.fp, fpr_dot(k, av, bv, r.sa, r.sb, r.fp, r.bf), r.mx, sl[8 * i +: 8], sl[256 + 8 * j +: 8],
                                 r.acc, r.C[i * N + j]);
     end
+    if (r.of != 0) begin                                             // 輸出格式: FP8 輸出比例 line + 預期位元組
+      logic [7:0] so [N];
+      ln = {16{$urandom()}};
+      for (int x = 0; x < N; x++) begin so[x] = (ur(0, 3) == 0) ? pick_sc() : 8'(ur(100, 160)); ln[(r.ot ? x : 32 + x) * 8 +: 8] = so[x]; end
+      if (r.of != 1) host_write(r.os, ln);
+      r.O = new[2 * N * N];
+      for (int i = 0; i < N; i++) for (int j = 0; j < N; j++) begin
+        logic [31:0] w = (!r.fp && !r.mx) ? mx_i2f(r.C[i * N + j]) : r.C[i * N + j];
+        int cls;
+        if (r.of == 1) begin
+          logic [15:0] h = ofr_bf16(w);
+          r.O[ofr_pos(N, i, j, r.ot, 0, 1)] = h[7:0]; r.O[ofr_pos(N, i, j, r.ot, 1, 1)] = h[15:8];
+        end else r.O[ofr_pos(N, i, j, r.ot, 0, 0)] = ofr_f8(w, so[r.ot ? i : j], r.of == 3, cls);
+      end
+    end
     do id = 8'($urandom()); while (inflight.exists(id) || pend_ids.exists(id));   // 在途命令之間 id 唯一
     pend_ids[id] = 1;
   endtask
@@ -212,9 +238,10 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
   task automatic issue(rec_t r, logic [7:0] id, input int tmo = 0);   // tmo > 0: 最多等 tmo 拍 (abort_burst; 之後撤回)
     inflight[id] = r; pend_ids.delete(id);
     cmd_valid = 1'b1; cmd_id = id; cmd_a_line = r.a; cmd_b_line = r.b; cmd_c_line = r.c; cmd_k = 16'(r.k);
-    cmd_a_signed = r.sa; cmd_b_signed = r.sb; cmd_acc = r.acc; cmd_mx = r.mx; cmd_s_line = r.s; cmd_fp = r.fp; cmd_bf = r.bf;
+    cmd_a_signed = r.sa; cmd_b_signed = r.sb; cmd_acc = r.acc_drv; cmd_mx = r.mx; cmd_s_line = r.s; cmd_fp = r.fp; cmd_bf = r.bf;
     cmd_nt = (r.nt == 1) ? 16'($urandom_range(1, 0)) : 16'(r.nt); cmd_b_ts = r.bts; cmd_c_ts = r.cts; cmd_spm = r.spm;
     cmd_cv = r.cv; cmd_rp = 20'($urandom()); cmd_ntx = 16'($urandom());
+    cmd_of = 2'(r.of_drv); cmd_ot = r.ot; cmd_os_line = r.os;
     if (r.cv) begin cmd_xb = {r.b, 6'b0} + 32'(r.xo); cmd_cp = 24'(N); cmd_kh = 3'd1; cmd_kw = 3'd1; cmd_s2 = 1'b0; end
     else begin cmd_xb = $urandom(); cmd_cp = 24'($urandom()); cmd_kh = 3'(ur(1, 7)); cmd_kw = 3'(ur(1, 7)); cmd_s2 = 1'($urandom()); end
     begin
@@ -233,6 +260,18 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
     r = inflight[id];
     // bank hammer: 偶爾連續多拍讀同一個 line (同一 bank), 檢查其他主端不會被餓死 (有界等待 / round-robin)
     if (!perf_mode && ur(0, 3) == 0) repeat (ur(4, 40)) host_read(r.c, ln);
+    if (r.of != 0) begin
+      for (int t = 0; t < r.nt; t++)
+        for (int l = 0; l < ((r.of == 1) ? N * N / 32 : N * N / 64); l++) begin
+          host_read(r.c + 26'(t) * r.cts + 26'(l), ln);
+          for (int b = 0; b < 64; b++)
+            if (ln[b * 8 +: 8] !== r.O[l * 64 + b]) begin
+              if (n_err < 20) $display("MISMATCH id=%0d of=%0d ot=%0d k=%0d t=%0d mx=%0d fp=%0d byte %0d dut=%h ref=%h", id, r.of, r.ot, r.k, t, r.mx, r.fp, l * 64 + b, ln[b * 8 +: 8], r.O[l * 64 + b]);
+              n_err++;
+            end
+        end
+      n_of++;
+    end else
     for (int t = 0; t < r.nt; t++)
       for (int l = 0; l < CL; l++) begin
         host_read(r.c + 26'(t) * r.cts + 26'(l), ln);
@@ -321,6 +360,7 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
       r.fp = 1'($urandom()); r.bf = 1'($urandom());
       // 多 tile 欄位全部隨機 (命令在寫回前就被 reset; nt 的高位元也經過佇列)
       r.nt = ur(1, 65535); r.bts = 26'($urandom()); r.cts = 26'($urandom()); r.spm = 1'($urandom()); r.cv = 1'($urandom());
+      r.acc_drv = r.acc; r.of_drv = ur(0, 3); r.of = 0; r.ot = 1'($urandom()); r.os = 26'($urandom());   // 輸出格式欄位也經過佇列
       do id = 8'($urandom()); while (inflight.exists(id));
       issue(r, id, 200);                  // 多 tile 命令可能很長: 佇列滿時不等它
                        // inflight 記錄讓「只寫 C 區」檢查接受其寫入
@@ -356,7 +396,7 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
     wait (!busy);
     prepare(ur(1, 2 * SPL), x, id, 2);
     // C 區與比例 line 之後第一個與 C 第一個 line 同 bank 的 line (雜湊對應; 仍在本命令的 slot 內)
-    scr = x.s + 26'd1;                      // 多 tile: C tiles 之後是比例 line, 再之後
+    scr = x.s + 26'd2;                      // 多 tile: C tiles 之後是比例 line、FP8 輸出比例 line (v6.3.19), 再之後
     while (npu_l2_bank(scr, $clog2(NB), $clog2(DEPTH)) != npu_l2_bank(x.c, $clog2(NB), $clog2(DEPTH))) scr++;
     fork
       begin issue(x, id); end
@@ -409,6 +449,7 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
     for (int b = 0; b < NB; b++) for (int d = 0; d < DEPTH; d++) dut.u_l2.mem[b][d] = {16{$urandom()}};
     r.k = k; r.sa = 1'($urandom()); r.sb = 1'($urandom()); r.acc = 1'b0; r.mx = 1'b0; r.fp = 1'b0; r.bf = 1'b0; r.slot = 0; r.ns = 1;
     r.nt = 1; r.bts = 26'($urandom()); r.cts = 26'($urandom()); r.spm = 1'($urandom()); r.cv = 1'b0;
+    r.acc_drv = 1'b0; r.of_drv = 0; r.of = 0; r.ot = 1'($urandom()); r.os = 26'($urandom());
     r.a = 26'($urandom()); r.b = 26'($urandom()); r.c = 26'($urandom());
     r.C = new[N * N];
     for (int i = 0; i < N; i++) for (int j = 0; j < N; j++) begin
@@ -495,6 +536,7 @@ module npu_core_tb #(parameter int N = 8, parameter int NCU = 4, parameter int N
         if (n_err > 30) break;
       end
     end
+    $display("NPUCORE: output-format commands checked %0d", n_of);
     $display("NPUCORE: N=%0d NCU=%0d NB=%0d seed=%0d issued=%0d completed=%0d resets=%0d max_q=%0d host_cu_overlap=%0d errors=%0d",
              N, NCU, NB, seed, n_issued, n_ok, n_rst, max_q, n_ovl, n_err);
     $display("NPUCORE_LS: cycles=%0d bank light-sleep ratio=%0.1f%%", all_cyc, 100.0 * real'(ls_cyc) / (real'(all_cyc) * NB));

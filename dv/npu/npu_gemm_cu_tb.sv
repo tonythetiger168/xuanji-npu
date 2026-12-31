@@ -16,9 +16,13 @@
 //   v6.3.18 卷積 (cv = 1): 約 1/5 的命令。隨機 Kh / Kw (1..7)、S (1 / 2)、Cin、nt、ntx、列距 / 通道距 (含 < 64 與非 64 的倍數) 與
 //   特徵圖的 byte 起點 (視窗跨 1 / 2 / 3 個 line), 偶爾 K 不是 Kh·Kw 的倍數 (最後一個視窗只用前段); 參考值為直接卷積
 //   (逐 k 從記憶體的特徵圖取 B[k][j]), 可與 spm / acc / mx / fp 並用。
+//   v6.3.19 輸出格式 (N >= 8): 約 1/3 的命令 of = 1..3 (BF16 planar / FP8 E4M3 / E5M2), 版面 ot 隨機; 參考 = 本來的 FP32 結果
+//   (整數非 MX 先 INT32 → FP32) 轉換後依版面排列 (BF16: 直接 RNE; FP8: 以實數找最近的碼, RNE, 飽和)。FP8 的輸出比例多依
+//   每列 / 每欄的最大值選 (落在可表示範圍), 偶爾隨機 / 0xFF。of ≠ 0 時 cmd_acc 隨機但參考不累加 (CU 忽略); N = 4 時 cmd_of 隨機 (忽略)。
 // plusargs: +seed=N  +cmds=N (預設 200)
 //=============================================================================
 `include "npu_fp_ref.svh"
+`include "npu_of_ref.svh"
 module npu_gemm_cu_tb #(parameter int N = 8);
   localparam int RP = (N == 32) ? 2 : 1;         // CU 讀取埠數 (與 npu_gemm_cu 相同公式)
   localparam int KMAX = 65535;
@@ -43,6 +47,9 @@ module npu_gemm_cu_tb #(parameter int N = 8);
   logic [23:0] cmd_cp = '0;
   logic [2:0]  cmd_kh = 3'd1, cmd_kw = 3'd1;
   logic [15:0] cmd_ntx = '0;
+  logic [1:0]  cmd_of = '0;
+  logic        cmd_ot = 1'b0;
+  logic [25:0] cmd_os_line = '0;
   localparam int NTM = 6;                        // 多 tile 命令的 tile 數上限
   localparam int SPM_L = 32 * N;                 // DUT 的 scratchpad line 數 (預設值)
   logic [RP-1:0] rd_req, rd_gnt;
@@ -60,10 +67,23 @@ module npu_gemm_cu_tb #(parameter int N = 8);
   int gnt_pct = 100;                           // 每拍給 grant 的機率 (%)
   logic [RP-1:0] rg;                           // 每個讀取埠各自隨機 grant
   logic wg;
+  // 定向段 (dir_lk, 命令 DIR0 .. DIR0+DIRN-1; 命令 2 是 scratchpad 溢出的定向命令): 埠 0 先不給取線器 grant, 等寫回器進入讀取狀態 (W_RD / W_SC / W_SO) 且 lk_f
+  // (取線器的請求先佔埠 0) 時才給: 這拍的 rd_gnt[0] 屬於取線器, 寫回器必須留在原狀態 (a_w_rd_gnt)。最多扣 300 拍。
+  localparam int DIRN = 24, DIR0 = 3;
+  bit dir_lk = 1'b0;
+  int dmode = -1;                              // 定向段命令種類: 0 = MX (W_SC), 1 = 累加 (W_RD), 2 = FP8 輸出 (W_SO, N >= 8)
+  int unsigned d_hold = 0, n_lkg[8] = '{default: 0};
+  wire w_rds = (dut.wst == 3'd4) || (dut.wst == 3'd5) || (dut.wst == 3'd6);   // W_RD / W_SC / W_SO
   always @(negedge clk) begin
     for (int p = 0; p < RP; p++) rg[p] = ($urandom_range(99, 0) < gnt_pct);
     wg = ($urandom_range(99, 0) < gnt_pct);
+    if (dir_lk) begin
+      if (dut.lk_f && w_rds) begin rg[0] = 1'b1; d_hold = 0; end
+      else if (dut.f_rq0 && !w_rds && (dut.pend || dut.wst == 3'd1) && d_hold < 300) begin rg[0] = 1'b0; d_hold++; end   // 寫回器即將進入讀取狀態: 有等待的 tile 或正在收集輸出 (W_OUT)
+      else begin rg[0] = 1'b1; d_hold = 0; end
+    end
   end
+  always @(posedge clk) if (rst_n && dir_lk && dut.lk_f && w_rds && rd_gnt[0]) n_lkg[dut.wst]++;
   assign rd_gnt  = rd_req & rg;
   assign wr_gnt  = wr_req && wg;
   for (genvar p = 0; p < RP; p++) begin : g_rd
@@ -89,12 +109,17 @@ module npu_gemm_cu_tb #(parameter int N = 8);
     logic [23:0] cp;
     int          kh, kw, ntx;
     logic [31:0] C [NTM][N][N];
+    int          of, of_drv;                   // v6.3.19: 輸出格式 (有效值; N = 4 時為 0) / 送到埠上的值
+    bit          ot, acc_drv;                  // 輸出版面 / 送到埠上的 cmd_acc
+    logic [25:0] os;                           // FP8 輸出比例 line
+    logic [7:0]  O [NTM][2*N*N];               // 輸出格式 ≠ 0 的預期位元組
   } rec_t;
   rec_t q [$];                                 // 已受理、尚未完成握手 (依受理順序)
   rec_t cur;                                   // 正在送出的命令
   bit f_spm = 0;                                 // 定向命令: 強制 spm = 1
   int unsigned n_fp = 0, n_bf = 0, n_mt = 0, n_spm = 0, n_fb = 0, n_bovl = 0, n_cv = 0, n_cv_s2 = 0, n_cv_tr = 0;
-  int unsigned n_win[3] = '{0, 0, 0};                // 卷積視窗跨 1 / 2 / 3 個 line 的次數 (參考模型統計)
+  int unsigned n_win[3] = '{0, 0, 0};
+  int unsigned n_of[4] = '{0, 0, 0, 0}, n_ot = 0, n_osat = 0, n_onan = 0, n_osub = 0;   // 輸出格式統計                // 卷積視窗跨 1 / 2 / 3 個 line 的次數 (參考模型統計)
   int unsigned seed, ncmds, n_ok = 0, n_rst = 0, n_err = 0, n_ovl = 0, n_three = 0, n_dwait = 0;
   logic [7:0] A[N][KMAX], B[KMAX][N];
 
@@ -175,12 +200,14 @@ module npu_gemm_cu_tb #(parameter int N = 8);
       cur.b = {(26-LW)'($urandom()), LW'(slot * SL + al + 1)};
       cur.c = {(26-LW)'($urandom()), LW'(slot * SL + al + 1 + cur.nt * (al + 3))};
       cur.s = {(26-LW)'($urandom()), LW'(slot * SL + SL - 1)};
+      cur.os = {(26-LW)'($urandom()), LW'(slot * SL + SL - 2)};
     end else if (serial) begin
       for (int r = 0; r < 3; r++) base[r] = RS * r;
       cur.a = {(26-LW)'($urandom()), LW'(ur(base[ra], base[ra] + RS - 2 - al))};
       cur.b = {(26-LW)'($urandom()), LW'(ur(base[rb], base[rb] + RS - 2 - al - (cur.nt - 1) * int'(cur.bts)))};
       cur.c = {(26-LW)'($urandom()), LW'(ur(base[rc], base[rc] + RS - 2 - CL - (cur.nt - 1) * int'(cur.cts)))};
       cur.s = {(26-LW)'($urandom()), LW'(base[rc] + RS - 1)};
+      cur.os = {(26-LW)'($urandom()), LW'(base[rc] + RS - 2)};
     end else begin
       // slot 內: A / B 各 (SL - CL) / 2 line (先後隨機), C 在最後 CL line
       bit sw = 1'($urandom());
@@ -188,9 +215,15 @@ module npu_gemm_cu_tb #(parameter int N = 8);
       cur.b = {(26-LW)'($urandom()), LW'(slot * SL + (sw ? 0 : (SL - CL) / 2))};
       cur.c = {(26-LW)'($urandom()), LW'(slot * SL + SL - CL)};
       cur.s = {(26-LW)'($urandom()), LW'(slot * SL + SL - CL - 1)};
+      cur.os = {(26-LW)'($urandom()), LW'(slot * SL + SL - CL - 2)};
     end
-    cur.k = k; cur.sa = 1'($urandom()); cur.sb = 1'($urandom()); cur.acc = (ur(0, 2) == 0); cur.mx = (ur(0, 2) == 0); cur.fp = (ur(0, 2) == 0); cur.bf = (ur(0, 1) == 0);   // bf 在整數命令也隨機 (應被忽略)
+    cur.k = k; cur.sa = 1'($urandom()); cur.sb = 1'($urandom()); cur.acc = (ur(0, 2) == 0); cur.mx = (ur(0, 1) == 0); cur.fp = (ur(0, 2) == 0); cur.bf = (ur(0, 1) == 0);   // bf 在整數命令也隨機 (應被忽略)
     if (cur.fp && k > KO) fmode = 0;                                  // 長命令: 有限值 (少 NaN / inf)
+    cur.of_drv = (ur(0, 2) == 0) ? ur(1, 3) : 0; cur.of = (N >= 8) ? cur.of_drv : 0; cur.ot = 1'($urandom());
+    cur.acc_drv = cur.acc; if (cur.of != 0) cur.acc = 0;                // 輸出格式 ≠ 0: CU 忽略累加
+    if (dmode >= 0) begin                                             // 定向段: 指定命令種類
+      cur.mx = (dmode == 0); cur.acc = (dmode == 1); cur.of_drv = (dmode == 2) ? 2 : 0; cur.of = (N >= 8) ? cur.of_drv : 0; cur.acc_drv = cur.acc;
+    end
     cur.serial = serial; cur.whole = serial; cur.tag = 8'(t);
     for (int l = 0; l < al + 1; l++) begin mem[(cur.a[LW-1:0] + l) % LINES] = {16{$urandom()}}; mem[(cur.b[LW-1:0] + l) % LINES] = {16{$urandom()}}; end
     for (int tt = 0; tt < cur.nt; tt++) for (int l = 0; l < CL; l++) mem[(cur.c[LW-1:0] + tt * cur.cts + l) % LINES] = {16{$urandom()}};
@@ -287,6 +320,7 @@ module npu_gemm_cu_tb #(parameter int N = 8);
     cur.xb = {(32-LW-6)'($urandom()), (LW+6)'(xb0)};
     cur.c = {(26-LW)'($urandom()), LW'(slot * SL + al + 1 + xl)};
     cur.cts = 26'(CL + ur(0, 2));
+    cur.os = {(26-LW)'($urandom()), LW'(slot * SL + SL - 1)};   // 卷積的 slot 只用到 SL - 3
     cur.spm = (ur(0, 1) == 0);
     if (cur.fp && cur.bf && k % 2 == 1 && k > 1) begin k--; cur.k = k; al = (k * N + 63) / 64; end
     // A (重寫, 一般版面) 與特徵圖 (隨機值)
@@ -327,9 +361,53 @@ module npu_gemm_cu_tb #(parameter int N = 8);
     n_cv++; n_cv_s2 += cur.s2;
   endfunction
 
+  // 命令準備完成後: 寫 FP8 輸出比例 line, 算出各 tile 的預期輸出位元組
+  function automatic void set_of();
+    logic [31:0] v [N][N];
+    logic [7:0] so [N];
+    int emax = (cur.of == 3) ? 15 : 8;
+    if (cur.of == 0) return;
+    n_of[cur.of]++; n_ot += cur.ot;
+    for (int i = 0; i < N; i++) for (int j = 0; j < N; j++) v[i][j] = (!cur.fp && !cur.mx) ? mx_i2f(cur.C[0][i][j]) : cur.C[0][i][j];
+    mem[cur.os[LW-1:0]] = {16{$urandom()}};
+    // 比例: 依 tile 0 的每列 (A 版面) / 每欄 (B 版面) 最大值, 加小擾動; 偶爾隨機 (含 0xFF)
+    for (int x = 0; x < N; x++) begin
+      int amx = 0;
+      for (int y = 0; y < N; y++) begin
+        logic [31:0] w = cur.ot ? v[x][y] : v[y][x];
+        if (w[30:23] != 8'hFF && int'(w[30:23]) > amx) amx = w[30:23];
+      end
+      if (ur(0, 7) == 0 || amx == 0) so[x] = pick_sc();
+      else so[x] = 8'((amx - emax + ur(-3, 3) < 0) ? 0 : (amx - emax + ur(-3, 3) > 254) ? 254 : amx - emax + ur(-3, 3));
+      put8(cur.os[LW-1:0], cur.ot ? x : 32 + x, so[x]);
+    end
+    for (int tt = 0; tt < cur.nt; tt++)
+      for (int i = 0; i < N; i++) for (int j = 0; j < N; j++) begin
+        logic [31:0] w = (!cur.fp && !cur.mx) ? mx_i2f(cur.C[tt][i][j]) : cur.C[tt][i][j];
+        int cls;
+        if (cur.of == 1) begin
+          logic [15:0] h = ofr_bf16(w);
+          cur.O[tt][ofr_pos(N, i, j, cur.ot, 0, 1)] = h[7:0]; cur.O[tt][ofr_pos(N, i, j, cur.ot, 1, 1)] = h[15:8];
+        end else begin
+          cur.O[tt][ofr_pos(N, i, j, cur.ot, 0, 0)] = ofr_f8(w, so[cur.ot ? i : j], cur.of == 3, cls);
+          n_osat += (cls == 1); n_onan += (cls == 2); n_osub += (cls == 3);
+        end
+      end
+  endfunction
+
   function automatic void check_done();
     if (q.size() == 0) begin $display("ERROR: done without outstanding command"); n_err++; return; end
     if (done_tag !== q[0].tag) begin $display("ERROR: done_tag %h expected %h", done_tag, q[0].tag); n_err++; end
+    if (q[0].of != 0) begin
+      for (int tt = 0; tt < q[0].nt; tt++)
+        for (int b = 0; b < ((q[0].of == 1) ? 2 * N * N : N * N); b++)
+          if (get8(q[0].c[LW-1:0] + tt * q[0].cts, b) !== q[0].O[tt][b]) begin
+            if (n_err < 20) $display("MISMATCH of=%0d ot=%0d k=%0d nt=%0d t=%0d mx=%0d fp=%0d bf=%0d cv=%0d byte %0d dut=%h ref=%h",
+                                     q[0].of, q[0].ot, q[0].k, q[0].nt, tt, q[0].mx, q[0].fp, q[0].bf, q[0].cv, b,
+                                     get8(q[0].c[LW-1:0] + tt * q[0].cts, b), q[0].O[tt][b]);
+            n_err++;
+          end
+    end else
     for (int tt = 0; tt < q[0].nt; tt++)
       for (int i = 0; i < N; i++) for (int j = 0; j < N; j++)
         if (get32(q[0].c[LW-1:0] + tt * q[0].cts, 4 * (i * N + j)) !== q[0].C[tt][i][j]) begin
@@ -362,9 +440,14 @@ module npu_gemm_cu_tb #(parameter int N = 8);
       // 長命令執行中不準備下一個 (它用整個記憶體)
       if (!has && t < ncmds + 2 && gap == 0 && !(q.size() != 0 && q[$].whole)) begin
         int k;                                         // initial 內帶初值的區域變數是 static: 分開賦值
+        int lk_miss;
         bit serial;
         bit mt;
         k = pick_k(t);
+        // 定向段: 命令 DIR0 .. DIR0+DIRN-1 輪流 MX / 累加 / FP8 輸出; 之後若還有狀態沒命中, 延長 (最多到 DIR0+4*DIRN) 並只出缺的種類
+        lk_miss = (n_lkg[5] == 0) ? 0 : (N >= 8 && n_lkg[6] == 0) ? 2 : (n_lkg[4] == 0) ? 1 : -1;
+        dir_lk = (t >= DIR0) && (t < DIR0 + DIRN || (t < DIR0 + 4 * DIRN && lk_miss >= 0));
+        dmode = !dir_lk ? -1 : (t >= DIR0 + DIRN) ? lk_miss : (N < 8 && (t - DIR0) % 3 == 2) ? 0 : (t - DIR0) % 3;
         mt = (t >= 2) && (ur(0, 2) == 0);
         // 串行多 tile: K 含 scratchpad 容量邊界 (2048 / 2049) 與超過容量
         f_spm = (t == 2);
@@ -373,10 +456,12 @@ module npu_gemm_cu_tb #(parameter int N = 8);
           0: k = SPM_L * (64 / N); 1: k = SPM_L * (64 / N) + 1; default: k = ur(SPM_L * (64 / N) - 64, 3000);
         endcase
         if (mt && k > 3000) mt = 0;
-        serial = (k > KO) || (ur(0, 9) == 0);          // 長命令或偶爾串行 (等前面全部完成)
+        if (dir_lk && k > KO) k = KO;                   // 定向段不串行: 長命令 (用整個記憶體) 縮短
+        serial = !dir_lk && ((k > KO) || (ur(0, 9) == 0));          // 長命令或偶爾串行 (等前面全部完成)
         if (!serial || q.size() == 0) begin
-          if (t >= 3 && ur(0, 4) == 0) make_conv(slot, t);
+          if (t >= 3 && !dir_lk && ur(0, 4) == 0) make_conv(slot, t);
           else make_cmd(k, k > KO, slot, t, mt);
+          set_of();
           cur.serial = serial;
           slot = (slot + 1) % NSLOT; t++; has = 1;
           test_en = (ur(0, 3) == 0);
@@ -387,7 +472,7 @@ module npu_gemm_cu_tb #(parameter int N = 8);
       cmd_a_line = cmd_valid ? cur.a : 26'($urandom()); cmd_b_line = cmd_valid ? cur.b : 26'($urandom());
       cmd_c_line = cmd_valid ? cur.c : 26'($urandom()); cmd_k = cmd_valid ? 16'(cur.k) : 16'($urandom());
       cmd_a_signed = cmd_valid ? cur.sa : 1'($urandom()); cmd_b_signed = cmd_valid ? cur.sb : 1'($urandom());
-      cmd_tag = cmd_valid ? cur.tag : 8'($urandom()); cmd_acc = cmd_valid ? cur.acc : 1'($urandom());
+      cmd_tag = cmd_valid ? cur.tag : 8'($urandom()); cmd_acc = cmd_valid ? cur.acc_drv : 1'($urandom());
       cmd_mx = cmd_valid ? cur.mx : 1'($urandom()); cmd_s_line = cmd_valid ? cur.s : 26'($urandom());
       cmd_fp = cmd_valid ? cur.fp : 1'($urandom()); cmd_bf = cmd_valid ? cur.bf : 1'($urandom());
       cmd_nt = cmd_valid ? ((cur.nt == 1) ? 16'($urandom_range(1, 0)) : 16'(cur.nt)) : 16'($urandom());
@@ -395,6 +480,8 @@ module npu_gemm_cu_tb #(parameter int N = 8);
       cmd_cv = cmd_valid ? cur.cv : 1'($urandom()); cmd_xb = cur.xb; cmd_rp = cur.rp; cmd_cp = cur.cp;
       cmd_kh = 3'(cur.kh); cmd_kw = 3'(cur.kw); cmd_s2 = cur.s2;
       cmd_ntx = cmd_valid ? 16'(cur.ntx) : 16'($urandom());
+      cmd_of = cmd_valid ? 2'(cur.of_drv) : 2'($urandom()); cmd_ot = cmd_valid ? cur.ot : 1'($urandom());
+      cmd_os_line = cmd_valid ? cur.os : 26'($urandom());
       if (dr_hold != 0) begin done_ready = 1'b0; dr_hold--; end
       else begin done_ready = (ur(0, 9) != 0); if (ur(0, 49) == 0) dr_hold = ur(1, 40); end
       // ---- 邊沿前取樣握手 (#2: 避開 negedge 的 grant 亂數) ----
@@ -403,19 +490,20 @@ module npu_gemm_cu_tb #(parameter int N = 8);
         bit in_c;                                 // 宣告的初始值在 Verilator 中只設一次 (static), 每次另行清除
         in_c = 0;
         if (q.size() != 0) for (int tt = 0; tt < q[0].nt; tt++)
-          if (wr_line >= q[0].c + 26'(tt) * q[0].cts && wr_line < q[0].c + 26'(tt) * q[0].cts + 26'(CL)) in_c = 1;
+          if (wr_line >= q[0].c + 26'(tt) * q[0].cts &&
+              wr_line < q[0].c + 26'(tt) * q[0].cts + 26'((q[0].of == 0) ? CL : (q[0].of == 1) ? N * N / 32 : N * N / 64)) in_c = 1;
         if (!in_c) begin $display("ERROR: write outside C region line=%h", wr_line); n_err++; end
       end
       if (done && !done_ready) n_dwait++;
       if (done && done_ready) begin check_done(); last_cyc = cyc; end
       if (cmd_valid && cmd_ready) begin
         if (q.size() != 0) n_ovl++;
-        q.push_back(cur); has = 0; gap = (ur(0, 3) == 0) ? ur(1, 4) : 0;
+        q.push_back(cur); has = 0; gap = (!dir_lk && ur(0, 3) == 0) ? ur(1, 4) : 0;
         if (q.size() == 3) n_three++;
       end
       @(posedge clk); #1; cyc++;
       // 偶爾在運算中途 reset: 丟棄在途命令
-      if (q.size() != 0 && !q[0].whole && ur(0, 1999) == 0) begin
+      if (q.size() != 0 && !q[0].whole && !dir_lk && ur(0, 1999) == 0) begin
         rst_n = 1'b0; cmd_valid = 1'b0; repeat (ur(1, 3)) @(posedge clk); #1 rst_n = 1'b1; n_rst++;
         if (!cmd_ready || busy || done) begin $display("ERROR: not idle after reset"); n_err++; end
         q.delete(); has = 0;
@@ -424,6 +512,10 @@ module npu_gemm_cu_tb #(parameter int N = 8);
     end
     repeat (2) @(posedge clk);
     if (busy) begin $display("ERROR: busy at end"); n_err++; end
+    $display("GEMMCU: out fmt bf16/e4m3/e5m2 %0d/%0d/%0d (A layout %0d; fp8 sat %0d nan %0d sub %0d)", n_of[1], n_of[2], n_of[3], n_ot, n_osat, n_onan, n_osub);
+    if (N >= 8 && ncmds >= 100 && (n_of[1] == 0 || n_of[2] == 0 || n_of[3] == 0 || n_ot == 0 || n_osat == 0 || n_osub == 0)) begin
+      $display("ERROR: output format cases not exercised"); n_err++;
+    end
     $display("GEMMCU: conv %0d (S=2 %0d, K truncated %0d; windows over 1/2/3 lines %0d/%0d/%0d)", n_cv, n_cv_s2, n_cv_tr, n_win[0], n_win[1], n_win[2]);
     $display("GEMMCU: seed=%0d cmds_ok=%0d (fp %0d bf16 %0d; multi-tile %0d: spm %0d spm-fallback %0d B-overlap %0d) resets=%0d overlapped=%0d three=%0d done_wait=%0d errors=%0d",
              seed, n_ok, n_fp, n_bf, n_mt, n_spm, n_fb, n_bovl, n_rst, n_ovl, n_three, n_dwait, n_err);
@@ -432,6 +524,10 @@ module npu_gemm_cu_tb #(parameter int N = 8);
       $display("ERROR: convolution cases not exercised"); n_err++;
     end
     if (n_ovl == 0 || n_three == 0) begin $display("ERROR: no overlap exercised"); n_err++; end
+    $display("GEMMCU: directed port-0 lock grants (fetcher grant while writer waits) W_RD/W_SC/W_SO %0d/%0d/%0d", n_lkg[4], n_lkg[5], n_lkg[6]);
+    if (ncmds >= DIR0 + DIRN && (n_lkg[4] == 0 || n_lkg[5] == 0 || (N >= 8 && n_lkg[6] == 0))) begin
+      $display("ERROR: directed lk_f sequence not hit"); n_err++;
+    end
     if (n_err == 0) $display("TB PASS"); else $display("TB FAIL");
     $finish;
   end

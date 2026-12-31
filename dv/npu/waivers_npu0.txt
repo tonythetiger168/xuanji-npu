@@ -1,3 +1,21 @@
 # NPU-0 (N=4, 原 X1-Nano): 結構常數
 # [C] N=4: C (4x4 INT32 = 64 B) 只佔 1 個 line, 寫回的 line 必含最後一列 (lr 恆 1)
 covergroup npu_gemm_cu_sva\.sv:\d+ .*mid_line # [C] 同上: 沒有「還有下一個 C line」的寫回
+# [U] v6.3.19 輸出格式 (BF16 / FP8): N=4 不支援 (cmd_of 被 OFM = 0 遮掉, of_* 恆 0; SVA a_of_n4 證明 of_w == 0), 以下皆不可達
+fsm_state fsm_npu_gemm_cu\.sv:\d+\s+fsmS_wst_W_(SO|OB)$ # [U] N=4: of_w == 0 (a_of_n4), 不讀輸出比例 / 不寫輸出影像
+fsm_arc fsm_npu_gemm_cu\.sv:\d+\s+fsmA_wst_\w+_to_W_(SO|OB)$ # [U] N=4: 同上, 不會進入 W_SO / W_OB
+fsm_arc fsm_npu_gemm_cu\.sv:\d+\s+fsmA_wst_W_(SO|OB)_to_\w+$ # [U] N=4: 同上, W_SO / W_OB 不可達, 其出弧亦然
+user npu_gemm_cu_sva\.sv:\d+\s+c_(sc_so|so_ovl|so_stall|ob_stall|ob_take|ob_ovl)$ # [U] N=4: 輸出格式的 cover 不可達 (a_of_n4)
+toggle npu_gemm_cu\.sv:\d+\s+(of_pend|o8_pend|so_a|so_b|ob_v|ob_line|w_st0)\[?[\d\]\[]*:[01]->[01]$ # [U] N=4: 輸出格式暫存器恆 0, ob_v / ob_line 接 0; w_st0 不取 W_SO
+expr npu_gemm_cu\.sv:\d+\s+.*\bo_w==1\b.* # [U] N=4: o_w 恆 0
+expr npu_gemm_cu\.sv:\d+\s+\(o8_w==1\) => 1$ # [U] N=4: o8_w 恆 0
+expr npu_gemm_cu\.sv:\d+\s+\(o_last==[01]\) => [01]$ # [U] N=4: 只在 W_OB 評估 (不可達)
+expr npu_gemm_cu\.sv:\d+\s+\(t_end==[01]\) => [01]$ # [U] N=4: W_OB 內的 t_end 判斷 (不可達); W_WR 的 t_end 為獨立運算式
+expr npu_gemm_cu\.sv:\d+\s+\(w_fin==0\) => 0$ # [U] N=4: (o_w && w_fin) 的 w_fin 只在 o_w = 1 時有影響
+expr npu_gemm_cu\.sv:\d+\s+\(f_w==0 && \(wst == W_OB\)==1 && wr_gnt==1 && o_last==1\) => 1$ # [U] N=4: W_OB 不可達
+expr npu_gemm_cu\.sv:\d+\s+\(\(\(cmd_of & OFM\) == 2'h0\)==0\) => 0$ # [U] N=4: OFM = 0, (cmd_of & OFM) 恆 0
+branch npu_gemm_cu\.sv:(414|520|522|534|536|537|538|539)\s.* # [U] N=4: o8_pend / o8_w / o_w 恆 0 的分支, W_SO / W_OB 的 case 項 (行號: w_st0、W_SC→W_SO、W_SO、W_WR→W_OB、W_OB; RTL 改動時須更新)
+line npu_gemm_cu\.sv:(522|523|536)\s.* # [U] N=4: W_SO / W_OB 的 case 項 (行號同上)
+toggle npu_gemm_cu\.sv:\d+\s+(of_w|o_ln|o8_w|o_last)\[?[\d\]\[]*:[01]->[01]$ # [U] N=4: of_w 恆 0 (a_of_n4), o_ln 只在 W_OB 變動; (SV 測試平台的隨機上電狀態偶爾會翻到, pyuvm 環境則不會)
+expr npu_gemm_cu\.sv:\d+\s+\(\(wst == W_(SO|OB)\)==1\) => 1$ # [U] N=4: W_SO / W_OB 不可達
+branch npu_gemm_cu\.sv:(192|236|368)\s.* # [U] N=4: o_last 的 o8_w 選擇、W_SO 的讀取 line、W_OB 的寫出資料 (行號; RTL 改動時須更新)

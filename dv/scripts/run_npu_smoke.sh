@@ -16,7 +16,7 @@ if [ "$N" -ge 32 ]; then NCU=${MAX_SMOKE_NCU:-2}; fi
 B=build/npu_smoke_${KIND}_$CFG; rm -rf "$B"; mkdir -p "$B"
 VF="--binary --timing -j ${JOBS:-2} --output-groups 64 --assert -Wno-fatal -Wno-lint -Wno-style --Mdir $B/tb"
 CU0="rtl/npu/npu_gemm_cu.sv dv/npu/npu_gemm_cu_sva.sv"
-CU="rtl/fp/fp_from_int.sv rtl/fp/fp_add.sv $CU0"   # npu_gemm_cu 的 MX 寫回用到 fp_from_int / fp_add (npu_ss 的檔案清單已含)
+CU="rtl/fp/fp_from_int.sv rtl/fp/fp_add.sv rtl/fp/fp_narrow.sv rtl/fp/fp_small_enc.sv $CU0"   # npu_gemm_cu 的 MX 寫回用到 fp_from_int / fp_add, 輸出格式用到 fp_narrow / fp_small_enc (npu_ss 的檔案清單已含)
 echo "##### NPU $KIND smoke, config $CFG: N=$N NCU=$NCU NB=$NB DEPTH=$DEPTH"
 t0=$(date +%s)
 if [ "$KIND" = core ]; then
@@ -29,7 +29,7 @@ if [ "$KIND" = core ]; then
 else
   # shellcheck disable=SC2086
   verilator $VF -Irtl/common -Idv/npu -Irtl/fp rtl/common/npu_pkg.sv rtl/common/clock_gate.sv rtl/npu/npu_pe_mac.sv rtl/npu/npu_mma.sv dv/npu/npu_mma_sva.sv \
-    rtl/fp/fp_add.sv rtl/fp/fp_mul.sv rtl/fp/fp_narrow.sv rtl/fp/fp_widen.sv rtl/fp/sfu.sv rtl/fp/fp_max.sv rtl/fp/fp_small_dec.sv \
+    rtl/fp/fp_add.sv rtl/fp/fp_mul.sv rtl/fp/fp_narrow.sv rtl/fp/fp_widen.sv rtl/fp/sfu.sv rtl/fp/fp_max.sv rtl/fp/fp_small_enc.sv rtl/fp/fp_small_dec.sv \
     rtl/fp/fp_mx_scale.sv rtl/fp/fp_from_int.sv rtl/npu/npu_vec.sv dv/vec/npu_vec_sva.sv rtl/npu/npu_vec_eng.sv dv/vec/npu_vec_eng_sva.sv \
     rtl/npu/npu_l2_arb2.sv dv/npu/npu_l2_arb2_sva.sv $CU0 rtl/npu/npu_l2_xbar.sv dv/npu/npu_l2_xbar_sva.sv \
     rtl/npu/npu_core.sv dv/npu/npu_core_sva.sv rtl/npu/npu_dma.sv rtl/npu/npu_rr_lock.sv rtl/npu/npu_dma_mc.sv rtl/npu/orca_npu_ss.sv rtl/npu/npu_kv_pager.sv rtl/npu/npu_moe_disp.sv rtl/npu/npu_llm_eng.sv dv/npu/npu_ss_sva.sv dv/npu/npu_ss_e2e_sva.sv dv/npu/npu_ss_tb.sv \

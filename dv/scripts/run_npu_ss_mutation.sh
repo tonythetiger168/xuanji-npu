@@ -20,7 +20,7 @@ fi
 M=build/npu_ss_mut_$CFG${SHARD:+_${SH_I}of${SH_N}}; rm -rf "$M"; mkdir -p "$M"
 echo "##### NPU subsystem mutation $CFG: N=$N NCU=$NCU NB=$NB${SHARD:+ (shard $SH_I / $SH_N)}"
 CU=rtl/npu/npu_gemm_cu.sv TILE=rtl/npu/orca_npu_ss.sv DMA=rtl/npu/npu_dma.sv ARB=rtl/npu/npu_l2_arb2.sv MC=rtl/npu/npu_dma_mc.sv RR=rtl/npu/npu_rr_lock.sv CORE=rtl/npu/npu_core.sv
-FP="rtl/fp/fp_add.sv rtl/fp/fp_mul.sv rtl/fp/fp_narrow.sv rtl/fp/fp_widen.sv rtl/fp/sfu.sv rtl/fp/fp_max.sv rtl/fp/fp_small_dec.sv
+FP="rtl/fp/fp_add.sv rtl/fp/fp_mul.sv rtl/fp/fp_narrow.sv rtl/fp/fp_widen.sv rtl/fp/sfu.sv rtl/fp/fp_max.sv rtl/fp/fp_small_enc.sv rtl/fp/fp_small_dec.sv
     rtl/fp/fp_mx_scale.sv rtl/fp/fp_from_int.sv rtl/npu/npu_vec.sv dv/vec/npu_vec_sva.sv rtl/npu/npu_vec_eng.sv dv/vec/npu_vec_eng_sva.sv"
 surv=0; nk=0; nt=0; mi=0
 mut() {   # name file old new
@@ -151,7 +151,11 @@ mut x_en_off     $TILE "  wire  h_x    = head.op == NPU_OP_XCMD && x_en;" "  wir
 mut x_en_nop     $TILE "(head.op == NPU_OP_XCMD && !x_en) ||" "1'b0 ||"                                           # EN = 0 的 op 7 不完成
 mut x_en_samp    $TILE "      if (x_st == X_IDLE) x_en_r <= xcmd_en;" "      x_en_r <= xcmd_en;"                # 讀描述子中途跟著改 (SVA a_x_en_hold)
 mut x_en_idle    $TILE "  wire  x_en   = (x_st == X_IDLE) ? xcmd_en : x_en_r;" "  wire  x_en   = x_en_r;"        # X_IDLE 用前一個命令的舊 EN (已排隊 op 7 先送出描述子讀取再變 NOP)
-mut x_ver_chk    $TILE "  wire        x_ver = xd[7:4] == NPU_XD_VER;" "  wire        x_ver = 1'b1;"              # 描述子版本不檢查
+mut x_ver_chk    $TILE "  wire        x_ver = xd[7:4] == NPU_XD_VER || xd[7:4] == NPU_XD_VER2;" "  wire        x_ver = 1'b1;"   # 描述子版本不檢查
+mut x_ver2_no    $TILE "  wire        x_ver = xd[7:4] == NPU_XD_VER || xd[7:4] == NPU_XD_VER2;" "  wire        x_ver = xd[7:4] == NPU_XD_VER;"   # 版本 2 當成不合法
+[ $N -ge 8 ] && mut x_v1_of $TILE "  wire        x_v2 = xd[7:4] == NPU_XD_VER2;" "  wire        x_v2 = 1'b1;"   # 版本 1 也解讀輸出格式 (保留位元)
+[ $N -ge 8 ] && mut x_of_acc $TILE "  wire  x_of_ok = x_of == 2'd0 || (N >= 8 && !xd[10]);" "  wire  x_of_ok = x_of == 2'd0 || N >= 8;"   # 輸出格式 + 累加沒有當 NOP
+[ $N -ge 8 ] && mut x_os_v2 $TILE "  wire [25:0] x_os = x_v2 ? xd[416 +: 26] : 26'd0;" "  wire [25:0] x_os = xd[384 +: 26];"   # FP8 輸出比例 line 取錯 word
 mut x_cv_ok      $TILE "(!xd[15] || x_cv_ok)" "1'b1"                                                            # 不合法的卷積參數仍執行
 mut x_nt         $TILE ".cmd_nt(h_x ? xd[160 +: 16] : 16'd0)" ".cmd_nt(16'd0)"                                  # XGEMM tile 數未傳
 mut x_k          $TILE "wire [15:0] x_k  = xd[31:16];" "wire [15:0] x_k  = xd[30:15];"                          # K 欄位位置錯

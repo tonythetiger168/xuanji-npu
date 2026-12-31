@@ -54,6 +54,9 @@ module npu_core
   input  logic [2:0]  cmd_kh, cmd_kw,
   input  logic        cmd_s2,
   input  logic [15:0] cmd_ntx,
+  input  logic [1:0]  cmd_of,            // v6.3.19: 輸出格式 / 版面 / FP8 輸出比例 line (見 npu_gemm_cu)
+  input  logic        cmd_ot,
+  input  logic [25:0] cmd_os_line,
   // 完成
   output logic        cpl_valid,
   input  logic        cpl_ready,
@@ -102,6 +105,9 @@ module npu_core
     logic [23:0] cp;
     logic [2:0]  kh, kw;
     logic [15:0] ntx;
+    logic [1:0]  of;
+    logic        ot;
+    logic [25:0] os;
   } cmd_t;
 
   // ---------------- 命令佇列 ----------------
@@ -135,7 +141,8 @@ module npu_core
     end else begin
       if (q_push) begin
         q[q_wr] <= '{id: cmd_id, a: cmd_a_line, b: cmd_b_line, c: cmd_c_line, k: cmd_k, sa: cmd_a_signed, sb: cmd_b_signed, acc: cmd_acc, mx: cmd_mx, sl: cmd_s_line, fp: cmd_fp, bf: cmd_bf, nt: cmd_nt, bts: cmd_b_ts, cts: cmd_c_ts, spm: cmd_spm,
-                     cv: cmd_cv, s2: cmd_s2, xb: cmd_xb, rp: cmd_rp, cp: cmd_cp, kh: cmd_kh, kw: cmd_kw, ntx: cmd_ntx};
+                     cv: cmd_cv, s2: cmd_s2, xb: cmd_xb, rp: cmd_rp, cp: cmd_cp, kh: cmd_kh, kw: cmd_kw, ntx: cmd_ntx,
+                     of: cmd_of, ot: cmd_ot, os: cmd_os_line};
         q_wr <= q_wr + 1'b1;
       end
       if (q_pop) q_rd <= q_rd + 1'b1;
@@ -172,7 +179,7 @@ module npu_core
       .cmd_a_signed(head.sa), .cmd_b_signed(head.sb), .cmd_acc(head.acc), .cmd_mx(head.mx), .cmd_s_line(head.sl), .cmd_fp(head.fp), .cmd_bf(head.bf), .cmd_tag(head.id),
       .cmd_nt(head.nt), .cmd_b_ts(head.bts), .cmd_c_ts(head.cts), .cmd_spm(head.spm),
       .cmd_cv(head.cv), .cmd_xb(head.xb), .cmd_rp(head.rp), .cmd_cp(head.cp), .cmd_kh(head.kh), .cmd_kw(head.kw),
-      .cmd_s2(head.s2), .cmd_ntx(head.ntx),
+      .cmd_s2(head.s2), .cmd_ntx(head.ntx), .cmd_of(head.of), .cmd_ot(head.ot), .cmd_os_line(head.os),
       .done(cu_done[i]), .done_ready(cu_dack[i]), .done_tag(cu_dtag[i]), .busy(cu_busy[i]), .feeding(cu_feed[i]),
       .rd_req(c_rq), .rd_line(c_rl), .rd_gnt(c_rg), .rd_data(c_rd),
       .wr_req(wr_req[i]), .wr_line(wr_line[i]), .wr_data(wr_data[i]), .wr_gnt(wr_gnt[i]));
